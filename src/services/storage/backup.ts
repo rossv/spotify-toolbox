@@ -1,9 +1,12 @@
+import { LIKED_SONGS_ID } from '../spotify'
 import type {
   Exclusion,
   ManagedPlaylist,
   Substitution,
   SyncState,
 } from './types'
+
+const spotifyIdPattern = /^[a-zA-Z0-9]+$/
 
 export interface Backup {
   version: 1
@@ -37,7 +40,7 @@ function string(value: unknown, allowEmpty = false): string {
 
 function identifier(value: unknown): string {
   const id = string(value)
-  if (!/^[a-zA-Z0-9]+$/.test(id))
+  if (!spotifyIdPattern.test(id))
     throw new Error('Backup contains an invalid Spotify ID.')
   return id
 }
@@ -68,7 +71,10 @@ function relationship(value: unknown): ManagedPlaylist {
     throw new Error('Backup contains an invalid relationship ID.')
   return {
     id: destinationId,
-    sourceId: identifier(entry.sourceId),
+    sourceId:
+      entry.sourceId === LIKED_SONGS_ID
+        ? LIKED_SONGS_ID
+        : identifier(entry.sourceId),
     destinationId,
     sourceName: string(entry.sourceName, true),
     destinationName: string(entry.destinationName, true),
@@ -130,6 +136,17 @@ function syncState(value: unknown): SyncState {
 }
 
 export function validateRelationships(relationships: ManagedPlaylist[]): void {
+  if (
+    relationships.some(
+      ({ sourceId, destinationId }) =>
+        !spotifyIdPattern.test(destinationId) ||
+        (sourceId !== LIKED_SONGS_ID && !spotifyIdPattern.test(sourceId)),
+    )
+  ) {
+    throw new Error(
+      'A managed relationship must use a valid Spotify source and a real playlist destination.',
+    )
+  }
   const destinations = new Set(
     relationships.map((entry) => entry.destinationId),
   )

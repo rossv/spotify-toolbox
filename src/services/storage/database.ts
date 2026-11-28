@@ -1,4 +1,5 @@
 import Dexie, { type Table } from 'dexie'
+import { LIKED_SONGS_ID } from '../spotify'
 import { type Backup, validateBackup, validateRelationships } from './backup'
 import type {
   Activity,
@@ -212,6 +213,9 @@ export class AccountStorage {
   }
 
   async putExclusions(entries: Exclusion[], bumpRules = false): Promise<void> {
+    if (entries.some(({ trackId }) => trackId === LIKED_SONGS_ID)) {
+      throw new Error('Choose a Spotify track for the exclusion.')
+    }
     await this.db.transaction(
       'rw',
       this.db.exclusions,
@@ -259,6 +263,9 @@ export class AccountStorage {
   }
 
   async putSubstitution(entry: Substitution, bumpRules = false): Promise<void> {
+    if ([entry.originalId, entry.candidateId].includes(LIKED_SONGS_ID)) {
+      throw new Error('Choose Spotify tracks for the substitution.')
+    }
     await this.db.transaction(
       'rw',
       this.db.substitutions,
@@ -333,6 +340,9 @@ export class AccountStorage {
   }
 
   async putOperation(operation: Operation): Promise<void> {
+    if (operation.destinationId === LIKED_SONGS_ID) {
+      throw new Error('Liked Songs can only be used as a source.')
+    }
     await this.db.transaction('rw', this.db.operations, async () => {
       const previous = await this.getOperation(operation.destinationId)
       if (previous && previous.kind !== operation.kind) {
@@ -459,6 +469,7 @@ export class AccountStorage {
         ]),
       )
       for (const id of playlistIds) {
+        if (id === LIKED_SONGS_ID) continue
         if (!(await verifyOwnership(id)))
           throw new Error(
             'A playlist in the backup could not be verified as owned.',

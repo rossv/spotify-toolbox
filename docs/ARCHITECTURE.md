@@ -17,6 +17,8 @@ The dashboard and hash router are static React components. The production build 
 
 Each workflow verifies the account and target. The importer protects both sides of a managed sync relationship. The sync reads a complete source and destination and rejects inconsistent snapshots. It derives an ordered output from original IDs, exclusions and eligible alternatives. Identical output produces no write. Straight additions can append; more complex changes use controlled replacement in batches. Every batch is journaled before mutation. The final verified baseline retains ordered mappings for later removal detection.
 
+Liked Songs is an account-scoped, read-only source. Spotify supplies saved tracks through offset pagination without a playlist snapshot. The sync compares complete ordered library reads before updating the destination and again before committing a changed destination’s baseline. An edit during a multi-batch write can require journal recovery. Ordinary playlists continue to use Spotify’s snapshot IDs.
+
 A lost response can mean Spotify applied the write. Both features read the resulting destination and reconcile it with recorded state. A user must review ambiguous recovery. External changes may race the last snapshot check because Spotify offers no atomic multi-request transaction. An uncertain playlist creation can leave a private, empty playlist; check Spotify before creating another.
 
 Web Locks serialize account operations across participating tabs, including changes affecting multiple playlists. Browsers without Web Locks serialize operations within one tab. Use a single tab in those browsers. The lock cannot coordinate other devices or Spotify clients.

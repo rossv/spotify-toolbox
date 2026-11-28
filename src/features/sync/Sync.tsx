@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Spotify, Playlist, Track } from '../../services/spotify'
+import {
+  LIKED_SONGS_ID,
+  type Spotify,
+  type Playlist,
+  type Track,
+} from '../../services/spotify'
 import { accountStorage } from '../../services/storage'
 import type {
   ManagedPlaylist,
@@ -14,6 +19,7 @@ type Props = {
   accountId: string | null
   onConnect: () => void
   initialResult?: SyncResult
+  hasLibraryReadScope: boolean
 }
 
 function message(error: unknown): string {
@@ -44,7 +50,13 @@ function trackLabel(track: Track) {
   return `${track.name} — ${track.artists.join(', ')}${track.album ? ` · ${track.album}` : ''}`
 }
 
-export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
+export function Sync({
+  spotify,
+  accountId,
+  onConnect,
+  initialResult,
+  hasLibraryReadScope,
+}: Props) {
   const storage = useMemo(
     () => (accountId ? accountStorage(accountId) : null),
     [accountId],
@@ -72,6 +84,38 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
   )
   const controller = useRef<AbortController | null>(null)
   const [canCancel, setCanCancel] = useState(false)
+
+  useEffect(() => {
+    if (!accountId) return
+    const key = `spotify-toolbox:sync-draft:${accountId}`
+    const raw = sessionStorage.getItem(key)
+    if (!raw) return
+    sessionStorage.removeItem(key)
+    try {
+      const draft: unknown = JSON.parse(raw)
+      if (
+        draft &&
+        typeof draft === 'object' &&
+        'name' in draft &&
+        typeof draft.name === 'string'
+      ) {
+        setSourceId(LIKED_SONGS_ID)
+        setName(draft.name.slice(0, 100))
+      }
+    } catch {
+      /* Ignore invalid or outdated drafts. */
+    }
+  }, [accountId])
+
+  function enableLikedSongs() {
+    if (accountId && sourceId === LIKED_SONGS_ID) {
+      sessionStorage.setItem(
+        `spotify-toolbox:sync-draft:${accountId}`,
+        JSON.stringify({ name }),
+      )
+    }
+    onConnect()
+  }
 
   const load = useCallback(async () => {
     if (!storage || !spotify) return
@@ -163,6 +207,20 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
     signal?: AbortSignal,
   ) {
     if (!service) return
+    if (
+      !hasLibraryReadScope &&
+      relationships.find((item) => item.id === id)?.sourceId === LIKED_SONGS_ID
+    ) {
+      setResults((previous) => ({
+        ...previous,
+        [id]: {
+          relationshipId: id,
+          status: 'failed',
+          message: 'Enable Liked Songs access before refreshing this playlist.',
+        },
+      }))
+      return
+    }
     const next = await service.refresh(id, {
       recovery,
       reviewToken,
@@ -173,9 +231,18 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
     await loadDetails()
   }
   async function create() {
-    if (!service || !sourceId) return
+    if (
+      !service ||
+      !sourceId ||
+      (sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
+    )
+      return
     await action(async () => {
-      setProgress('Creating private destination…')
+      setProgress(
+        sourceId === LIKED_SONGS_ID
+          ? 'Reading Liked Songs before creating your private copy…'
+          : 'Creating private destination…',
+      )
       const relationship = await service.create(
         sourceId,
         name.trim() || undefined,
@@ -208,8 +275,8 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
         <p className="eyebrow">Your tools / Clean Playlist Sync</p>
         <h1>Clean Playlist Sync</h1>
         <p>
-          Create a private copy and refresh it whenever you choose. Your source
-          playlist is never changed.
+          Create a private copy of Liked Songs or one of your playlists. Each
+          manual refresh updates the copy.
         </p>
       </div>
       {error && (
@@ -245,13 +312,14 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
           </p>
         </div>
         <label className="form-field">
-          Source playlist
+          Source
           <select
             value={sourceId}
             onChange={(event) => setSourceId(event.target.value)}
             disabled={busy}
           >
-            <option value="">Choose an owned playlist</option>
+            <option value="">Choose a source</option>
+            <option value={LIKED_SONGS_ID}>Liked Songs</option>
             {sources.map((source) => (
               <option key={source.id} value={source.id}>
                 {source.name}
@@ -259,15 +327,32 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
             ))}
           </select>
         </label>
+        {sourceId === LIKED_SONGS_ID && !hasLibraryReadScope && (
+          <div className="status">
+            <p>
+              Allow Spotify access to your saved tracks to create and refresh a
+              copy of Liked Songs.
+            </p>
+            <button
+              className="button button--secondary"
+              disabled={busy}
+              onClick={enableLikedSongs}
+            >
+              Enable Liked Songs
+            </button>
+          </div>
+        )}
         <label className="form-field">
           Destination name <span className="muted">(optional)</span>
           <input
             value={name}
             onChange={(event) => setName(event.target.value)}
             placeholder={
-              sources.find((source) => source.id === sourceId)
-                ? `${sources.find((source) => source.id === sourceId)?.name} (Clean)`
-                : 'Source name (Clean)'
+              sourceId === LIKED_SONGS_ID
+                ? 'Liked Songs (Clean)'
+                : sources.find((source) => source.id === sourceId)
+                  ? `${sources.find((source) => source.id === sourceId)?.name} (Clean)`
+                  : 'Source name (Clean)'
             }
             disabled={busy}
           />
@@ -275,7 +360,11 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
         <div>
           <button
             className="button button--primary"
-            disabled={busy || !sourceId}
+            disabled={
+              busy ||
+              !sourceId ||
+              (sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
+            }
             onClick={() => void create()}
           >
             Create and refresh
@@ -345,14 +434,23 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
                       </td>
                       <td>
                         <a
-                          href={`https://open.spotify.com/playlist/${encodeURIComponent(item.sourceId)}`}
+                          href={
+                            item.sourceId === LIKED_SONGS_ID
+                              ? 'https://open.spotify.com/collection/tracks'
+                              : `https://open.spotify.com/playlist/${encodeURIComponent(item.sourceId)}`
+                          }
                           target="_blank"
                           rel="noreferrer"
                         >
                           {item.sourceName}
                         </a>
                       </td>
-                      <td>{results[item.id]?.status ?? 'Ready'}</td>
+                      <td>
+                        {item.sourceId === LIKED_SONGS_ID &&
+                        !hasLibraryReadScope
+                          ? 'Permission needed'
+                          : (results[item.id]?.status ?? 'Ready')}
+                      </td>
                       <td>
                         <button
                           className="button button--secondary"
@@ -363,7 +461,11 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
                         </button>{' '}
                         <button
                           className="button button--secondary"
-                          disabled={busy}
+                          disabled={
+                            busy ||
+                            (item.sourceId === LIKED_SONGS_ID &&
+                              !hasLibraryReadScope)
+                          }
                           onClick={() =>
                             void action(
                               (signal) =>
@@ -390,6 +492,21 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
             <h2>{selected.destinationName}</h2>
             <p className="muted">Source: {selected.sourceName}</p>
           </div>
+          {selected.sourceId === LIKED_SONGS_ID && !hasLibraryReadScope && (
+            <div className="status">
+              <p>
+                Reconnect to allow access to Liked Songs before refreshing this
+                copy.
+              </p>
+              <button
+                className="button button--secondary"
+                disabled={busy}
+                onClick={enableLikedSongs}
+              >
+                Enable Liked Songs
+              </button>
+            </div>
+          )}
           <label>
             <input
               type="checkbox"
@@ -450,7 +567,11 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
                 {result.review.canRepair && (
                   <button
                     className="button button--secondary"
-                    disabled={busy}
+                    disabled={
+                      busy ||
+                      (selected.sourceId === LIKED_SONGS_ID &&
+                        !hasLibraryReadScope)
+                    }
                     onClick={() =>
                       void action(
                         (signal) =>
@@ -470,7 +591,11 @@ export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
                 {result.review.canAcceptRemovals && (
                   <button
                     className="button button--secondary"
-                    disabled={busy}
+                    disabled={
+                      busy ||
+                      (selected.sourceId === LIKED_SONGS_ID &&
+                        !hasLibraryReadScope)
+                    }
                     onClick={() =>
                       void action(
                         (signal) =>

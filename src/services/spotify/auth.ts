@@ -1,8 +1,13 @@
 import { SpotifyError } from './errors'
 
 const ACCOUNTS_URL = 'https://accounts.spotify.com'
-const SCOPES =
-  'playlist-read-private playlist-modify-private playlist-modify-public'
+const LIBRARY_READ_SCOPE = 'user-library-read'
+const SCOPES = [
+  'playlist-read-private',
+  'playlist-modify-private',
+  'playlist-modify-public',
+  LIBRARY_READ_SCOPE,
+].join(' ')
 const CALLBACK_PARAMS = ['code', 'state', 'error', 'error_description'] as const
 
 interface PendingLogin {
@@ -10,6 +15,7 @@ interface PendingLogin {
   state: string
   redirectUri: string
   startedAt: number
+  requestedScopes: string
 }
 
 interface AccessToken {
@@ -36,6 +42,7 @@ function randomCode(): string {
 export class SpotifyAuth implements SpotifyCredentials {
   private readonly sessionKey: string
   private readonly pendingKey: string
+  private readonly scopesKey: string
   private access?: AccessToken
   private refreshRequest?: Promise<string>
   private callbackRequest?: Promise<boolean>
@@ -50,10 +57,19 @@ export class SpotifyAuth implements SpotifyCredentials {
       'spotify-toolbox:' + new URL(redirectUri).pathname + ':' + clientId
     this.sessionKey = namespace + ':refresh'
     this.pendingKey = namespace + ':pending'
+    this.scopesKey = namespace + ':scopes'
   }
 
   hasSession(): boolean {
     return !!this.access || !!sessionStorage.getItem(this.sessionKey)
+  }
+
+  hasLibraryReadScope(): boolean {
+    const scopes = sessionStorage.getItem(this.scopesKey)
+    return (
+      this.hasSession() &&
+      (scopes?.split(/\s+/).includes(LIBRARY_READ_SCOPE) ?? false)
+    )
   }
 
   async beginLogin(): Promise<void> {
@@ -88,13 +104,14 @@ export class SpotifyAuth implements SpotifyCredentials {
       state,
       redirectUri: this.redirectUri,
       startedAt: Date.now(),
+      requestedScopes: SCOPES,
     }
     sessionStorage.setItem(this.pendingKey, JSON.stringify(pending))
     const params = new URLSearchParams({
       client_id: this.clientId,
       response_type: 'code',
       redirect_uri: this.redirectUri,
-      scope: SCOPES,
+      scope: pending.requestedScopes,
       code_challenge_method: 'S256',
       code_challenge: base64url(new Uint8Array(hash)),
       state,
@@ -157,12 +174,17 @@ export class SpotifyAuth implements SpotifyCredentials {
         'Spotify did not return a valid authorization code.',
       )
     this.logout()
-    await this.exchange({
-      grant_type: 'authorization_code',
-      code: code[0],
-      redirect_uri: pending.redirectUri,
-      code_verifier: pending.verifier,
-    })
+    await this.exchange(
+      {
+        grant_type: 'authorization_code',
+        code: code[0],
+        redirect_uri: pending.redirectUri,
+        code_verifier: pending.verifier,
+      },
+      typeof pending.requestedScopes === 'string'
+        ? pending.requestedScopes
+        : undefined,
+    )
     return true
   }
 
@@ -196,10 +218,14 @@ export class SpotifyAuth implements SpotifyCredentials {
     this.access = undefined
     this.refreshRequest = undefined
     sessionStorage.removeItem(this.sessionKey)
+    sessionStorage.removeItem(this.scopesKey)
     sessionStorage.removeItem(this.pendingKey)
   }
 
-  private async exchange(params: Record<string, string>): Promise<string> {
+  private async exchange(
+    params: Record<string, string>,
+    requestedScopes?: string,
+  ): Promise<string> {
     const generation = this.generation
     let response: Response
     try {
@@ -219,6 +245,7 @@ export class SpotifyAuth implements SpotifyCredentials {
       access_token?: string
       expires_in?: number
       refresh_token?: string
+      scope?: string
     } | null
     if (generation !== this.generation)
       throw new SpotifyError('The Spotify session changed. Connect again.', 401)
@@ -249,6 +276,14 @@ export class SpotifyAuth implements SpotifyCredentials {
 
     if (typeof data.refresh_token === 'string' && data.refresh_token) {
       sessionStorage.setItem(this.sessionKey, data.refresh_token)
+    }
+    // OAuth permits scope omission when the grant matches the request.
+    // The fallback comes only from the validated authorization transaction.
+    const scope = data.scope === undefined ? requestedScopes : data.scope
+    if (typeof scope === 'string') {
+      sessionStorage.setItem(this.scopesKey, scope)
+    } else if (data.scope !== undefined) {
+      sessionStorage.removeItem(this.scopesKey)
     }
     this.access = {
       value: data.access_token,

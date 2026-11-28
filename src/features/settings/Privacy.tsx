@@ -10,8 +10,9 @@ export function Privacy() {
         <p>
           Spotify handles sign-in. The app sends track lookups, playlist
           requests and the changes you initiate directly from your browser to
-          Spotify. It requests access to read private playlists and edit your
-          public or private playlists. Your password stays with Spotify.
+          Spotify. It requests access to read your Liked Songs and private
+          playlists, and to edit your public or private playlists. Liked Songs
+          is read only. Your password stays with Spotify.
         </p>
         <h2>Data on this device</h2>
         <p>

@@ -6,6 +6,7 @@ export { SpotifyAuth } from './auth'
 export { SpotifyError } from './errors'
 
 export const PLAYLIST_WRITE_LIMIT = 100
+export const LIKED_SONGS_ID = 'library:liked-songs'
 
 export interface Account {
   id: string
@@ -46,6 +47,7 @@ export interface Spotify {
   ownedPlaylists(signal?: AbortSignal): Promise<Playlist[]>
   playlist(id: string, signal?: AbortSignal): Promise<Playlist>
   readPlaylist(id: string, signal?: AbortSignal): Promise<PlaylistRead>
+  readLikedSongs(account: Account, signal?: AbortSignal): Promise<PlaylistRead>
   search(query: string, signal?: AbortSignal): Promise<Track[]>
   track(id: string, signal?: AbortSignal): Promise<Track>
   createPlaylist(name: string, signal?: AbortSignal): Promise<Playlist>
@@ -208,6 +210,54 @@ export class SpotifyService implements Spotify {
       )
     }
     return { playlist: after, items }
+  }
+
+  async readLikedSongs(
+    account: Account,
+    signal?: AbortSignal,
+  ): Promise<PlaylistRead> {
+    const ownerId = account.userId ?? account.id
+    const verifyOwner = async () => {
+      const active = await this.me(signal)
+      if (
+        active.id !== account.id ||
+        (active.userId ?? active.id) !== ownerId
+      ) {
+        throw new SpotifyError(
+          'The signed-in Spotify account changed. Connect again before reading Liked Songs.',
+          409,
+        )
+      }
+    }
+    await verifyOwner()
+    const items = await this.pages(
+      '/v1/me/tracks',
+      (value) => {
+        const entry = asObject(value)
+        if (!entry || !('track' in entry)) throw invalidPayload()
+        return decodeItem(entry)
+      },
+      signal,
+    )
+    await verifyOwner()
+
+    // Spotify exposes no library snapshot. Include all normalized fields used
+    // by sync so a metadata change is detectable even when order is unchanged.
+    const encoded = new TextEncoder().encode(JSON.stringify(items))
+    const digest = await crypto.subtle.digest('SHA-256', encoded)
+    signal?.throwIfAborted()
+    const snapshotId = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('')
+    return {
+      playlist: {
+        id: LIKED_SONGS_ID,
+        name: 'Liked Songs',
+        ownerId,
+        snapshotId,
+      },
+      items,
+    }
   }
 
   async search(query: string, signal?: AbortSignal): Promise<Track[]> {

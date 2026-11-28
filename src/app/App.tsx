@@ -12,7 +12,12 @@ import { Privacy } from '../features/settings/Privacy'
 import { SyncService, type SyncResult } from '../features/sync'
 import { Settings } from '../features/settings/Settings'
 import { ActivityPage } from '../features/activity/ActivityPage'
-import { SpotifyAuth, SpotifyService, type Account } from '../services/spotify'
+import {
+  LIKED_SONGS_ID,
+  SpotifyAuth,
+  SpotifyService,
+  type Account,
+} from '../services/spotify'
 import {
   accountStorage,
   type Activity,
@@ -82,30 +87,31 @@ export function App() {
     let active = true
     async function start() {
       try {
-        const returned = await auth.completeCallback()
+        let returning = false
+        try {
+          returning = await auth.completeCallback()
+        } catch (error) {
+          // A declined permission upgrade can leave the previous session usable.
+          returning = true
+          if (active) setNotice(readable(error))
+        }
+        if (returning && active) {
+          const next = sessionStorage.getItem(routeKey)
+          sessionStorage.removeItem(routeKey)
+          if (
+            next &&
+            /^\/(?:importer|sync(?:\/[a-zA-Z0-9]+)?|activity|settings)?$/.test(
+              next,
+            )
+          )
+            window.location.hash = '#' + next
+        }
         if (auth.hasSession()) {
           const profile = await api.me()
           if (active) setAccount(profile)
         }
-        if (returned) {
-          const next = sessionStorage.getItem(routeKey)
-          sessionStorage.removeItem(routeKey)
-          if (
-            active &&
-            next &&
-            /^\/(importer|sync|activity|settings)?$/.test(next)
-          )
-            window.location.hash = '#' + next
-        }
-      } catch (err) {
-        if (active) {
-          if (
-            hasImporterDraft() &&
-            sessionStorage.getItem(routeKey) === '/importer'
-          )
-            window.location.hash = '#/importer'
-          setNotice(readable(err))
-        }
+      } catch (error) {
+        if (active) setNotice(readable(error))
       } finally {
         if (active) setReady(true)
       }
@@ -148,10 +154,17 @@ export function App() {
     if (!account) return
     setNotice('Checking playlist…')
     try {
-      const result = await new SyncService(
-        api,
-        accountStorage(account.id),
-      ).refresh(id)
+      const store = accountStorage(account.id)
+      const relationship = await store.getManagedPlaylist(id)
+      if (
+        relationship?.sourceId === LIKED_SONGS_ID &&
+        !auth.hasLibraryReadScope()
+      ) {
+        setNotice('Enable Liked Songs to refresh this clean copy.')
+        window.location.hash = '#/sync/' + encodeURIComponent(id)
+        return
+      }
+      const result = await new SyncService(api, store).refresh(id)
       setNotice(result.message)
       if (result.review || result.alternatives?.length) {
         setDashboardReview({ accountId: account.id, result })
@@ -225,6 +238,7 @@ export function App() {
         <Sync
           key={account?.id ?? 'guest'}
           {...feature}
+          hasLibraryReadScope={!!account && auth.hasLibraryReadScope()}
           initialResult={
             dashboardReview &&
             dashboardReview.accountId === account?.id &&

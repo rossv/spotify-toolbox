@@ -23,7 +23,10 @@ type MockPlaylist = {
   items: (typeof track)[]
 }
 
-async function mockSpotify(page: Page) {
+async function mockSpotify(
+  page: Page,
+  options: { denyUpgrade?: boolean; existingScope?: boolean } = {},
+) {
   const playlists: MockPlaylist[] = [
     {
       id: 'source',
@@ -41,22 +44,54 @@ async function mockSpotify(page: Page) {
     },
   ]
   const writes: { id: string; method: string; uris: string[] }[] = []
+  const savedRequests: string[] = []
   await page.addInitScript(
-    ({ id }) => {
+    ({ id, existingScope }) => {
+      if (location.hostname !== '127.0.0.1' || sessionStorage.getItem('fixture-seeded')) return
+      sessionStorage.setItem('fixture-seeded', 'true')
       localStorage.setItem('spotify-toolbox:client-id', id)
+      if (existingScope)
+        sessionStorage.setItem(
+          `spotify-toolbox:${location.pathname}:${id}:scopes`,
+          'user-library-read',
+        )
       sessionStorage.setItem(
         `spotify-toolbox:${location.pathname}:${id}:refresh`,
         'mock-refresh-token',
       )
     },
-    { id: clientId },
+    { id: clientId, existingScope: !!options.existingScope },
   )
-  await page.route('https://accounts.spotify.com/api/token', (route) =>
-    route.fulfill({
+  const authorizationScopes: string[] = []
+  await page.route('https://accounts.spotify.com/authorize**', (route) => {
+    const url = new URL(route.request().url())
+    authorizationScopes.push(url.searchParams.get('scope') ?? '')
+    const callback = new URL(url.searchParams.get('redirect_uri')!)
+    if (options.denyUpgrade) callback.searchParams.set('error', 'access_denied')
+    else callback.searchParams.set('code', 'mock-code')
+    callback.searchParams.set('state', url.searchParams.get('state')!)
+    return route.fulfill({
+      status: 302,
+      headers: { location: callback.toString() },
+    })
+  })
+  await page.route('https://accounts.spotify.com/api/token', (route) => {
+    const body = new URLSearchParams(route.request().postData() ?? '')
+    return route.fulfill({
       headers: { 'access-control-allow-origin': '*' },
-      json: { access_token: 'mock-access-token', expires_in: 3600 },
-    }),
-  )
+      json: {
+        access_token: 'mock-access-token',
+        expires_in: 3600,
+        ...(body.get('grant_type') === 'authorization_code'
+          ? {
+              refresh_token: 'mock-refresh-token',
+              scope:
+                'playlist-read-private playlist-modify-private playlist-modify-public user-library-read',
+            }
+          : {}),
+      },
+    })
+  })
   await page.route('https://api.spotify.com/v1/**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
@@ -91,6 +126,16 @@ async function mockSpotify(page: Page) {
       playlists.push(created)
       return json(created)
     }
+    if (path === '/v1/me/tracks') {
+      savedRequests.push(method)
+      if (method !== 'GET') return route.fulfill({ status: 405, headers })
+      return json({
+        items: [{ added_at: '2025-01-01T00:00:00Z', track }],
+        offset: 0,
+        total: 1,
+        next: null,
+      })
+    }
     if (path === '/v1/search') return json({ tracks: { items: [track] } })
     if (path === `/v1/tracks/${trackId}`) return json(track)
     const match = path.match(/^\/v1\/playlists\/([^/]+)(\/items)?$/)
@@ -120,7 +165,7 @@ async function mockSpotify(page: Page) {
       json: { error: 'Unexpected mock request' },
     })
   })
-  return { writes, playlists }
+  return { writes, playlists, savedRequests, authorizationScopes }
 }
 
 test('imports a reviewed track into an owned playlist', async ({ page }) => {
@@ -132,7 +177,9 @@ test('imports a reviewed track into an owned playlist', async ({ page }) => {
     page.getByRole('heading', { name: 'Review matches' }),
   ).toBeVisible()
   await expect(page.getByText('1 of 1 selected for import')).toBeVisible()
-  await page.getByRole('combobox', { name: 'Playlist', exact: true }).selectOption('importdest')
+  await page
+    .getByRole('combobox', { name: 'Playlist', exact: true })
+    .selectOption('importdest')
   await page.getByRole('button', { name: 'Import 1 track' }).click()
   await expect(
     page.getByRole('heading', { name: 'Import results' }),
@@ -150,7 +197,7 @@ test('creates a clean copy and refreshes unchanged without writing', async ({
 }) => {
   const { writes, playlists } = await mockSpotify(page)
   await page.goto('#/sync')
-  await page.getByLabel('Source playlist').selectOption('source')
+  await page.getByRole('combobox', { name: 'Source', exact: true }).selectOption('source')
   await page.getByRole('button', { name: 'Create and refresh' }).click()
   await expect(page.getByText('Destination synced and verified.')).toBeVisible()
   expect(playlists.find((item) => item.id === 'cleancopy')?.items).toEqual([
@@ -167,4 +214,89 @@ test('creates a clean copy and refreshes unchanged without writing', async ({
   await expect(page.getByRole('button', { name: 'Restore' })).toBeVisible()
   await page.getByRole('button', { name: 'Restore' }).click()
   await expect(page.getByText('No custom exclusions.')).toBeVisible()
+})
+
+test('upgrades a legacy session and syncs Liked Songs without modifying the library', async ({
+  page,
+}) => {
+  const { writes, playlists, savedRequests, authorizationScopes } =
+    await mockSpotify(page)
+  await page.goto('#/sync')
+  await page
+    .getByRole('combobox', { name: 'Source', exact: true })
+    .selectOption('library:liked-songs')
+  await expect(
+    page.getByRole('button', { name: 'Create and refresh' }),
+  ).toBeDisabled()
+  await page.getByLabel(/Destination name/).fill('My liked clean copy')
+  await page.getByRole('button', { name: 'Enable Liked Songs' }).click()
+  await expect(page.getByRole('combobox', { name: 'Source', exact: true })).toHaveValue(
+    'library:liked-songs',
+  )
+  await expect(page.getByLabel(/Destination name/)).toHaveValue(
+    'My liked clean copy',
+  )
+  await expect(
+    page.getByRole('button', { name: 'Create and refresh' }),
+  ).toBeEnabled()
+  expect(authorizationScopes).toHaveLength(1)
+  expect(authorizationScopes[0].split(' ')).toContain('user-library-read')
+  await page.getByRole('button', { name: 'Create and refresh' }).click()
+  await expect(page.getByText('Destination synced and verified.')).toBeVisible()
+  expect(playlists.find((item) => item.id === 'cleancopy')?.name).toBe(
+    'My liked clean copy',
+  )
+  expect(playlists.find((item) => item.id === 'cleancopy')?.items).toEqual([
+    track,
+  ])
+  expect(writes).toEqual([
+    { id: 'cleancopy', method: 'POST', uris: [track.uri] },
+  ])
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(page.getByText('Destination is up to date.')).toBeVisible()
+  expect(writes).toHaveLength(1)
+  expect(savedRequests.length).toBeGreaterThan(0)
+  expect(savedRequests.every((method) => method === 'GET')).toBe(true)
+})
+
+test('keeps the existing session usable when Liked Songs access is declined', async ({
+  page,
+}) => {
+  const { writes, savedRequests } = await mockSpotify(page, {
+    denyUpgrade: true,
+  })
+  await page.goto('#/sync')
+  await page
+    .getByRole('combobox', { name: 'Source', exact: true })
+    .selectOption('library:liked-songs')
+  await page.getByRole('button', { name: 'Enable Liked Songs' }).click()
+  await expect(page.getByRole('combobox', { name: 'Source', exact: true })).toHaveValue(
+    'library:liked-songs',
+  )
+  await expect(
+    page.getByRole('button', { name: 'Create and refresh' }),
+  ).toBeDisabled()
+  await page.getByRole('combobox', { name: 'Source', exact: true }).selectOption('source')
+  await page.getByRole('button', { name: 'Create and refresh' }).click()
+  await expect(page.getByText('Destination synced and verified.')).toBeVisible()
+  expect(writes).toEqual([
+    { id: 'cleancopy', method: 'POST', uris: [track.uri] },
+  ])
+  expect(savedRequests).toEqual([])
+})
+
+test('preserves an existing library grant when a token refresh omits scope', async ({
+  page,
+}) => {
+  await mockSpotify(page, { existingScope: true })
+  await page.goto('#/sync')
+  await page
+    .getByRole('combobox', { name: 'Source', exact: true })
+    .selectOption('library:liked-songs')
+  await expect(
+    page.getByRole('button', { name: 'Create and refresh' }),
+  ).toBeEnabled()
+  await expect(
+    page.getByRole('button', { name: 'Enable Liked Songs' }),
+  ).toHaveCount(0)
 })

@@ -1,4 +1,5 @@
 import {
+  LIKED_SONGS_ID,
   PLAYLIST_WRITE_LIMIT,
   type Account,
   type Playlist,
@@ -132,6 +133,36 @@ export class SyncService {
     return account
   }
 
+  private async readSource(
+    id: string,
+    account: Account,
+    signal?: AbortSignal,
+  ): Promise<PlaylistRead> {
+    const source =
+      id === LIKED_SONGS_ID
+        ? await this.api.readLikedSongs(account, signal)
+        : await this.api.readPlaylist(id, signal)
+    requireOwner(source.playlist, id, account)
+    return source
+  }
+
+  private async verifySource(
+    source: Playlist,
+    account: Account,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const current =
+      source.id === LIKED_SONGS_ID
+        ? (await this.readSource(source.id, account, signal)).playlist
+        : await this.api.playlist(source.id, signal)
+    requireOwner(current, source.id, account)
+    if (source.snapshotId !== current.snapshotId) {
+      throw new SyncError(
+        'The source changed during refresh. Refresh again using its latest contents.',
+      )
+    }
+  }
+
   async create(
     sourceId: string,
     name?: string,
@@ -149,13 +180,14 @@ export class SyncService {
         throw new SyncError(
           'Resolve the unfinished operation on this source before creating a relationship.',
         )
-      const source = await this.api.readPlaylist(sourceId, signal)
-      requireOwner(source.playlist, sourceId, account)
+      const source = await this.readSource(sourceId, account, signal)
       const destinationName = name?.trim() || `${source.playlist.name} (Clean)`
       if (destinationName.length > 100)
         throw new SyncError(
           'Use 100 characters or fewer for the destination name.',
         )
+      if (sourceId === LIKED_SONGS_ID)
+        await this.verifySource(source.playlist, account, signal)
       signal?.throwIfAborted()
       let destination
       try {
@@ -168,6 +200,7 @@ export class SyncService {
       // Keep the successful create result even if cancellation arrives after Spotify returns it.
       requireOwner(destination, destination.id, account)
       if (
+        destination.id === LIKED_SONGS_ID ||
         destination.id === sourceId ||
         relationships.some(
           (entry) =>
@@ -369,9 +402,11 @@ export class SyncService {
     record: () => void,
   ): Promise<SyncResult> {
     const { id, sourceId, destinationId } = relationship
+    const librarySource = sourceId === LIKED_SONGS_ID
     const account = await this.account(signal)
     const relationships = await this.storage.listManagedPlaylists()
     if (
+      destinationId === LIKED_SONGS_ID ||
       sourceId === destinationId ||
       relationships.some(
         (entry) =>
@@ -395,9 +430,12 @@ export class SyncService {
       )
     }
 
-    onProgress?.('Reading source and destination playlists')
-    const source = await this.api.readPlaylist(sourceId, signal)
-    requireOwner(source.playlist, sourceId, account)
+    onProgress?.(
+      librarySource
+        ? 'Reading Liked Songs and destination playlist'
+        : 'Reading source and destination playlists',
+    )
+    const source = await this.readSource(sourceId, account, signal)
     const destination = await this.api.readPlaylist(destinationId, signal)
     requireOwner(destination.playlist, destinationId, account)
     const before = itemUris(destination)
@@ -550,14 +588,10 @@ export class SyncService {
     }
 
     let snapshot = destination.playlist.snapshotId
-    const check = async () => {
+    const check = async ({ verifyLibrary = false } = {}) => {
       signal?.throwIfAborted()
-      const currentSource = await this.api.playlist(sourceId, signal)
-      requireOwner(currentSource, sourceId, account)
-      if (currentSource.snapshotId !== source.playlist.snapshotId)
-        throw new SyncError(
-          'The source changed during refresh. Refresh again using its latest contents.',
-        )
+      if (!librarySource || verifyLibrary)
+        await this.verifySource(source.playlist, account, signal)
       const currentDestination = await this.api.playlist(destinationId, signal)
       requireOwner(currentDestination, destinationId, account)
       if (currentDestination.snapshotId !== snapshot)
@@ -565,7 +599,10 @@ export class SyncService {
           'The destination changed during refresh. Refresh again to inspect its latest contents.',
         )
     }
-    await check()
+    // The saved-tracks API has no snapshot endpoint. Re-read the library at the
+    // write boundary and after verification, and keep destination checks per batch.
+    if (librarySource) onProgress?.('Checking that Liked Songs is unchanged')
+    await check({ verifyLibrary: true })
     let rulesVersion = relationship.rulesVersion
     if (inferred.length) {
       await this.storage.putExclusions(
@@ -631,7 +668,8 @@ export class SyncService {
           'The destination does not match the expected track order. Refresh again to review the unfinished sync.',
         )
       }
-      await check()
+      if (librarySource) onProgress?.('Verifying Liked Songs')
+      await check({ verifyLibrary: true })
     }
 
     signal?.throwIfAborted()

@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { LIKED_SONGS_ID } from '../../src/services/spotify'
 import {
   AccountStorage,
   ToolboxDatabase,
@@ -153,6 +154,59 @@ describe('account storage', () => {
 })
 
 describe('backup and restore', () => {
+  it('round-trips Liked Songs as the account’s source and verifies all real playlists', async () => {
+    const likedSongs = {
+      ...relationship,
+      id: 'likedDestination',
+      sourceId: LIKED_SONGS_ID,
+      destinationId: 'likedDestination',
+    }
+    await account.putManagedPlaylist(relationship)
+    await account.putManagedPlaylist(likedSongs)
+    const backup = JSON.parse(JSON.stringify(await account.exportBackup()))
+    await account.reset()
+    const verified = new Set<string>()
+    await account.restoreBackup(backup, 'replace', async (id) => {
+      verified.add(id)
+      return true
+    })
+    expect(verified).toEqual(
+      new Set(['source', 'destination', 'likedDestination']),
+    )
+    expect(await account.getManagedPlaylist(likedSongs.id)).toEqual(likedSongs)
+    await expect(
+      other.restoreBackup(backup, 'replace', async () => true),
+    ).rejects.toThrow('different Spotify account')
+  })
+
+  it('rejects the Liked Songs ID as a destination or track identity', async () => {
+    await expect(
+      account.putManagedPlaylist({
+        ...relationship,
+        id: LIKED_SONGS_ID,
+        destinationId: LIKED_SONGS_ID,
+      }),
+    ).rejects.toThrow('real playlist destination')
+    await expect(
+      account.putOperation({ ...operation, destinationId: LIKED_SONGS_ID }),
+    ).rejects.toThrow('only be used as a source')
+    await account.putManagedPlaylist(relationship)
+    await expect(
+      account.putExclusions([{ ...exclusion, trackId: LIKED_SONGS_ID }]),
+    ).rejects.toThrow('Choose a Spotify track')
+    const backup = await account.exportBackup()
+    await expect(
+      account.restoreBackup(
+        {
+          ...backup,
+          exclusions: [{ ...exclusion, trackId: LIKED_SONGS_ID }],
+        },
+        'merge',
+        async () => true,
+      ),
+    ).rejects.toThrow('invalid Spotify ID')
+  })
+
   it('round-trips configuration with a stale baseline and excludes journals and activity', async () => {
     await account.putManagedPlaylist(relationship)
     await account.commitSyncState(baseline, relationship.destinationId)

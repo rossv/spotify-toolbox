@@ -1,10 +1,11 @@
 import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type {
-  Playlist,
-  PlaylistRead,
-  Spotify,
-  Track,
+import {
+  LIKED_SONGS_ID,
+  type Playlist,
+  type PlaylistRead,
+  type Spotify,
+  type Track,
 } from '../../services/spotify'
 import { AccountStorage, ToolboxDatabase } from '../../services/storage'
 import { SyncService } from './index'
@@ -42,7 +43,12 @@ function mockSpotify() {
     playlists.set(id, {
       playlist: {
         id,
-        name: id === sourceId ? 'Source' : 'Destination',
+        name:
+          id === LIKED_SONGS_ID
+            ? 'Liked Songs'
+            : id === sourceId
+              ? 'Source'
+              : 'Destination',
         ownerId,
         snapshotId,
       },
@@ -72,6 +78,7 @@ function mockSpotify() {
     ),
     playlist: vi.fn(async (id: string) => read(id).playlist),
     readPlaylist: vi.fn(async (id: string) => read(id)),
+    readLikedSongs: vi.fn(async () => read(LIKED_SONGS_ID)),
     createPlaylist: vi.fn(async (name: string): Promise<Playlist> => {
       write(destinationId, [])
       const result = playlists.get(destinationId)!.playlist
@@ -159,6 +166,145 @@ describe('clean playlist sync', () => {
       { originalId: a.id, uri: a.uri },
       { originalId: b.id, uri: b.uri },
     ])
+  })
+
+  it('creates and refreshes a Liked Songs source using only its read endpoint', async () => {
+    mock.write(LIKED_SONGS_ID, [b, explicit, a, b, null])
+    const relationship = await service.create(LIKED_SONGS_ID)
+    expect(relationship).toMatchObject({
+      sourceId: LIKED_SONGS_ID,
+      sourceName: 'Liked Songs',
+      destinationName: 'Liked Songs (Clean)',
+    })
+    expect(mock.api.readLikedSongs).toHaveBeenCalledTimes(2)
+    mock.api.readLikedSongs.mockClear()
+    expect(await refresh()).toMatchObject({
+      status: 'success',
+      counts: { excluded: 1, skipped: 1 },
+    })
+    expect(mock.destination()).toEqual([b.uri, a.uri, b.uri])
+    expect(mock.api.readLikedSongs).toHaveBeenCalledTimes(3)
+    expect(
+      mock.api.playlist.mock.calls.every(([id]) => id === destinationId),
+    ).toBe(true)
+    expect(
+      mock.api.readPlaylist.mock.calls.every(([id]) => id === destinationId),
+    ).toBe(true)
+    mock.api.readLikedSongs.mockClear()
+    expect((await refresh()).status).toBe('no-change')
+    expect(mock.api.readLikedSongs).toHaveBeenCalledTimes(2)
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(mock.api.replace).not.toHaveBeenCalled()
+  })
+
+  it('does not create a destination for an incomplete, drifting, or cancelled library read', async () => {
+    mock.write(LIKED_SONGS_ID, [a])
+    mock.api.readLikedSongs.mockRejectedValueOnce(
+      new Error('Second page failed'),
+    )
+    await expect(service.create(LIKED_SONGS_ID)).rejects.toThrow(
+      'Second page failed',
+    )
+    mock.api.readLikedSongs.mockImplementationOnce(async () => {
+      const initial = mock.read(LIKED_SONGS_ID)
+      mock.write(LIKED_SONGS_ID, [a, b])
+      return initial
+    })
+    await expect(service.create(LIKED_SONGS_ID)).rejects.toThrow(
+      'source changed',
+    )
+    const controller = new AbortController()
+    mock.api.readLikedSongs
+      .mockImplementationOnce(async () => mock.read(LIKED_SONGS_ID))
+      .mockImplementationOnce(async () => {
+        controller.abort()
+        return mock.read(LIKED_SONGS_ID)
+      })
+    await expect(
+      service.create(LIKED_SONGS_ID, undefined, controller.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' })
+    expect(mock.api.createPlaylist).not.toHaveBeenCalled()
+  })
+
+  it('blocks item writes on incomplete or changing Liked Songs before the first batch', async () => {
+    mock.write(LIKED_SONGS_ID, [a, b])
+    await service.create(LIKED_SONGS_ID)
+    mock.api.readLikedSongs.mockRejectedValueOnce(
+      new Error('Second page failed'),
+    )
+    expect((await refresh()).status).toBe('failed')
+    mock.api.readLikedSongs.mockImplementationOnce(async () => {
+      const initial = mock.read(LIKED_SONGS_ID)
+      mock.write(LIKED_SONGS_ID, [a])
+      return initial
+    })
+    expect(await refresh()).toMatchObject({
+      status: 'failed',
+      message: expect.stringContaining('source changed'),
+    })
+    expect(mock.api.append).not.toHaveBeenCalled()
+    expect(mock.api.replace).not.toHaveBeenCalled()
+    expect(await storage.getOperation(destinationId)).toBeUndefined()
+  })
+
+  it('checks a multi-batch library without re-reading it per batch and retains recovery on drift', async () => {
+    const songs = Array.from({ length: 330 }, (_, index) => track(index + 1))
+    mock.write(LIKED_SONGS_ID, songs)
+    await service.create(LIKED_SONGS_ID)
+    mock.api.readLikedSongs.mockClear()
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementationOnce(async (id, uris) => {
+      const snapshot = await append(id, uris)
+      mock.write(LIKED_SONGS_ID, [...songs, track(331)])
+      return snapshot
+    })
+    expect((await refresh()).status).toBe('partial')
+    expect(mock.api.readLikedSongs).toHaveBeenCalledTimes(3)
+    expect(mock.api.append.mock.calls.map(([, batch]) => batch.length)).toEqual(
+      [100, 100, 100, 30],
+    )
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+    expect(await storage.getSyncState(destinationId)).toBeUndefined()
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+    expect((await refresh()).status).toBe('success')
+    expect(mock.destination()).toEqual(
+      [...songs, track(331)].map(({ uri }) => uri),
+    )
+    expect(await storage.getOperation(destinationId)).toBeUndefined()
+  })
+
+  it('keeps a verified manual removal through a partial Liked Songs write', async () => {
+    const d = track(5)
+    mock.write(LIKED_SONGS_ID, [a, b, c])
+    await service.create(LIKED_SONGS_ID)
+    await refresh()
+    mock.write(destinationId, [a, c])
+    mock.write(LIKED_SONGS_ID, [a, b, c, d])
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementationOnce(async (id, uris) => {
+      const snapshot = await append(id, uris)
+      mock.write(LIKED_SONGS_ID, [a, c, d])
+      return snapshot
+    })
+    expect((await refresh()).status).toBe('partial')
+    expect(await storage.listExclusions(destinationId)).toMatchObject([
+      { trackId: b.id, provenance: 'inferred' },
+    ])
+    mock.write(LIKED_SONGS_ID, [a, b, c, d])
+    expect((await refresh()).status).toBe('no-change')
+    expect(mock.destination()).toEqual([a.uri, c.uri, d.uri])
+  })
+
+  it('defends against a Liked Songs destination returned by playlist creation', async () => {
+    mock.write(sourceId, [a])
+    mock.write(LIKED_SONGS_ID, [a])
+    mock.api.createPlaylist.mockResolvedValueOnce(
+      mock.read(LIKED_SONGS_ID).playlist,
+    )
+    await expect(service.create(sourceId)).rejects.toThrow(
+      'destination already in use',
+    )
+    expect(await storage.listManagedPlaylists()).toEqual([])
   })
 
   it('writes nothing if source retrieval fails or ownership changes', async () => {

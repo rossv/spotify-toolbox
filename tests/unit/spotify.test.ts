@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { SpotifyAuth, SpotifyService } from '../../src/services/spotify'
+import {
+  LIKED_SONGS_ID,
+  SpotifyAuth,
+  SpotifyService,
+} from '../../src/services/spotify'
 import { SpotifyClient } from '../../src/services/spotify/client'
 
 function harness() {
@@ -204,6 +208,96 @@ describe('Spotify API', () => {
   })
 })
 
+describe('Spotify Liked Songs', () => {
+  const profile = { id: 'owner', account_id: 'stable' }
+  const account = { id: 'stable', userId: 'owner', name: 'Test profile' }
+  const secondTrack = { ...track, id: 'other', uri: 'spotify:track:other' }
+
+  it('verifies ownership, paginates, and fingerprints order and track metadata', async () => {
+    const { request, api } = harness()
+    const read = async (tracks: unknown[]) => {
+      request
+        .mockResolvedValueOnce(Response.json(profile))
+        .mockResolvedValueOnce(
+          Response.json({
+            offset: 0,
+            total: 2,
+            items: [{ track: tracks[0] }],
+            next: 'https://api.spotify.com/v1/me/tracks?offset=1&limit=50',
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            offset: 1,
+            total: 2,
+            items: [{ track: tracks[1] }],
+            next: null,
+          }),
+        )
+        .mockResolvedValueOnce(Response.json(profile))
+      return api.readLikedSongs(account)
+    }
+    const original = await read([track, secondTrack])
+    expect(original.playlist).toEqual({
+      id: LIKED_SONGS_ID,
+      name: 'Liked Songs',
+      ownerId: 'owner',
+      snapshotId: expect.stringMatching(/^[a-f0-9]{64}$/),
+    })
+    expect(original.items.map((item) => item.uri)).toEqual([
+      track.uri,
+      secondTrack.uri,
+    ])
+    expect((await read([track, secondTrack])).playlist.snapshotId).toBe(
+      original.playlist.snapshotId,
+    )
+    expect((await read([secondTrack, track])).playlist.snapshotId).not.toBe(
+      original.playlist.snapshotId,
+    )
+    expect(
+      (await read([{ ...track, explicit: true }, secondTrack])).playlist
+        .snapshotId,
+    ).not.toBe(original.playlist.snapshotId)
+    expect(String(request.mock.calls[1][0])).toBe(
+      'https://api.spotify.com/v1/me/tracks?limit=50&offset=0',
+    )
+    expect(String(request.mock.calls[2][0])).toBe(
+      'https://api.spotify.com/v1/me/tracks?limit=50&offset=1',
+    )
+  })
+
+  it('fails closed for an account change or an incomplete saved-tracks page', async () => {
+    const { request, api } = harness()
+    request
+      .mockResolvedValueOnce(Response.json(profile))
+      .mockResolvedValueOnce(
+        Response.json({ offset: 0, total: 0, items: [], next: null }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ id: 'otherUser', account_id: 'otherAccount' }),
+      )
+      .mockResolvedValueOnce(Response.json(profile))
+      .mockResolvedValueOnce(
+        Response.json({ offset: 0, total: 2, items: [{ track }], next: null }),
+      )
+    await expect(api.readLikedSongs(account)).rejects.toMatchObject({
+      status: 409,
+    })
+    await expect(api.readLikedSongs(account)).rejects.toThrow(
+      'incomplete or inconsistent',
+    )
+  })
+
+  it('rejects its virtual source ID for playlist mutations', async () => {
+    const { request, api } = harness()
+    await expect(api.append(LIKED_SONGS_ID, [track.uri])).rejects.toThrow(
+      'invalid',
+    )
+    await expect(api.replace(LIKED_SONGS_ID, [])).rejects.toThrow('invalid')
+    expect(request).not.toHaveBeenCalled()
+  })
+})
+
 function authHarness() {
   const values = new Map<string, string>()
   const session = {
@@ -223,7 +317,13 @@ function authHarness() {
   vi.stubGlobal('sessionStorage', session)
   vi.stubGlobal('window', { history, location })
   vi.stubGlobal('fetch', request)
-  return { location, history, request, auth: new SpotifyAuth('a'.repeat(32)) }
+  return {
+    location,
+    history,
+    request,
+    values,
+    auth: new SpotifyAuth('a'.repeat(32)),
+  }
 }
 
 afterEach(() => vi.unstubAllGlobals())
@@ -249,6 +349,9 @@ describe('Spotify PKCE', () => {
     await auth.beginLogin()
     const authorization = new URL(location.assign.mock.calls[0][0])
     expect(authorization.searchParams.get('code_challenge_method')).toBe('S256')
+    expect(authorization.searchParams.get('scope')?.split(' ')).toContain(
+      'user-library-read',
+    )
     location.href +=
       '?code=trusted&state=' + authorization.searchParams.get('state')
     request
@@ -276,11 +379,51 @@ describe('Spotify PKCE', () => {
     )
     expect(await auth.accessToken()).toBe('access')
     expect(auth.hasSession()).toBe(true)
+    expect(auth.hasLibraryReadScope()).toBe(true)
     await expect(auth.accessToken('access')).rejects.toMatchObject({
       status: 401,
     })
     expect(auth.hasSession()).toBe(false)
+    expect(auth.hasLibraryReadScope()).toBe(false)
   })
+
+  it.each([
+    ['older pending authorization', true, undefined],
+    ['an explicit partial grant', false, 'playlist-read-private'],
+  ])(
+    'leaves library access unconfirmed for %s',
+    async (_case, legacy, scope) => {
+      const { auth, request, location, values } = authHarness()
+      await auth.beginLogin()
+      const authorization = new URL(location.assign.mock.calls[0][0])
+      if (legacy) {
+        const key = [...values.keys()].find((entry) =>
+          entry.endsWith(':pending'),
+        )!
+        const { requestedScopes, ...pending } = JSON.parse(values.get(key)!)
+        expect(requestedScopes).toContain('user-library-read')
+        values.set(key, JSON.stringify(pending))
+      }
+      location.href +=
+        '?code=trusted&state=' + authorization.searchParams.get('state')
+      request
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: 'access',
+            refresh_token: 'refresh',
+            expires_in: 3600,
+            scope,
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ access_token: 'refreshed', expires_in: 3600 }),
+        )
+      await expect(auth.completeCallback()).resolves.toBe(true)
+      expect(auth.hasLibraryReadScope()).toBe(false)
+      await expect(auth.accessToken('access')).resolves.toBe('refreshed')
+      expect(auth.hasLibraryReadScope()).toBe(false)
+    },
+  )
 
   it('deduplicates concurrent refreshes and uses the rotated token thereafter', async () => {
     const { auth, request, location } = authHarness()
@@ -294,6 +437,7 @@ describe('Spotify PKCE', () => {
           access_token: 'first',
           refresh_token: 'original',
           expires_in: 3600,
+          scope: 'playlist-read-private user-library-read',
         }),
       )
       .mockResolvedValueOnce(
@@ -307,15 +451,20 @@ describe('Spotify PKCE', () => {
         Response.json({ access_token: 'third', expires_in: 3600 }),
       )
     await auth.completeCallback()
+    expect(auth.hasLibraryReadScope()).toBe(true)
+    expect(new SpotifyAuth('a'.repeat(32)).hasLibraryReadScope()).toBe(true)
     await expect(
       Promise.all([auth.accessToken('first'), auth.accessToken('first')]),
     ).resolves.toEqual(['second', 'second'])
     expect(request).toHaveBeenCalledTimes(2)
+    expect(auth.hasLibraryReadScope()).toBe(true)
     await expect(auth.accessToken('second')).resolves.toBe('third')
     expect(
       (request.mock.calls[2]?.[1]?.body as URLSearchParams).get(
         'refresh_token',
       ),
     ).toBe('rotated')
+    auth.logout()
+    expect(auth.hasLibraryReadScope()).toBe(false)
   })
 })
