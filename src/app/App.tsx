@@ -69,7 +69,7 @@ export function App() {
   const [account, setAccount] = useState<Account | null>(null)
   const [ready, setReady] = useState(false)
   const [route, setRoute] = useState(getRoute)
-  const [dashboardReview, setDashboardReview] = useState<{
+  const [latestSync, setLatestSync] = useState<{
     accountId: string
     result: SyncResult
   } | null>(null)
@@ -138,7 +138,7 @@ export function App() {
     auth.logout()
     sessionStorage.removeItem(routeKey)
     setAccount(null)
-    setDashboardReview(null)
+    setLatestSync(null)
     setNotice('Disconnected from Spotify.')
   }
   function saveClient(value: string) {
@@ -165,11 +165,9 @@ export function App() {
         return
       }
       const result = await new SyncService(api, store).refresh(id)
-      setNotice(result.message)
-      if (result.review || result.alternatives?.length) {
-        setDashboardReview({ accountId: account.id, result })
-        window.location.hash = '#/sync/' + encodeURIComponent(id)
-      }
+      setLatestSync({ accountId: account.id, result })
+      setNotice('')
+      window.location.hash = '#/sync/' + encodeURIComponent(id)
     } catch (err) {
       setNotice(readable(err))
     }
@@ -229,6 +227,7 @@ export function App() {
       ) : route === '/activity' ? (
         <ActivityPage
           items={data?.activity ?? []}
+          managed={data?.managed ?? []}
           connected={!!account}
           onConnect={connect}
         />
@@ -239,13 +238,12 @@ export function App() {
           key={account?.id ?? 'guest'}
           {...feature}
           hasLibraryReadScope={!!account && auth.hasLibraryReadScope()}
+          onResult={(result) => {
+            if (account) setLatestSync({ accountId: account.id, result })
+          }}
           initialResult={
-            dashboardReview &&
-            dashboardReview.accountId === account?.id &&
-            route ===
-              '/sync/' +
-                encodeURIComponent(dashboardReview.result.relationshipId)
-              ? dashboardReview.result
+            latestSync && latestSync.accountId === account?.id
+              ? latestSync.result
               : undefined
           }
         />

@@ -1,3 +1,4 @@
+import { liveQuery } from 'dexie'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   LIKED_SONGS_ID,
@@ -13,12 +14,15 @@ import type {
 } from '../../services/storage'
 import { SyncService } from './index'
 import type { SyncResult } from './index'
+import { inspectSync, type SyncInspection } from './inspection'
+import { RunDiagnostics, InspectionDetails } from './Diagnostics'
 
 type Props = {
   spotify: Spotify | null
   accountId: string | null
   onConnect: () => void
   initialResult?: SyncResult
+  onResult?: (result: SyncResult) => void
   hasLibraryReadScope: boolean
 }
 
@@ -55,6 +59,7 @@ export function Sync({
   accountId,
   onConnect,
   initialResult,
+  onResult,
   hasLibraryReadScope,
 }: Props) {
   const storage = useMemo(
@@ -82,6 +87,21 @@ export function Sync({
   const [results, setResults] = useState<Record<string, SyncResult>>(() =>
     initialResult ? { [initialResult.relationshipId]: initialResult } : {},
   )
+  const [inspections, setInspections] = useState<
+    Record<string, SyncInspection>
+  >({})
+  const [pendingIds, setPendingIds] = useState<Set<string>>(new Set())
+  useEffect(() => {
+    if (!storage) return
+    const subscription = liveQuery(() =>
+      storage.pendingDestinationIds(),
+    ).subscribe({
+      next: (ids) => setPendingIds(new Set(ids)),
+      error: () =>
+        setError('Could not load pending write records from this browser.'),
+    })
+    return () => subscription.unsubscribe()
+  }, [storage])
   const controller = useRef<AbortController | null>(null)
   const [canCancel, setCanCancel] = useState(false)
 
@@ -119,19 +139,8 @@ export function Sync({
 
   const load = useCallback(async () => {
     if (!storage || !spotify) return
-    const [managed, playlists] = await Promise.all([
-      storage.listManagedPlaylists(),
-      spotify.ownedPlaylists(),
-    ])
+    const managed = await storage.listManagedPlaylists()
     setRelationships(managed)
-    setSources(
-      playlists.filter(
-        (item) =>
-          !managed.some(
-            (relationship) => relationship.destinationId === item.id,
-          ),
-      ),
-    )
     const hashId = relationshipFromHash()
     setSelectedId((current) =>
       managed.some((item) => item.id === hashId)
@@ -140,6 +149,22 @@ export function Sync({
           ? current
           : (managed[0]?.id ?? ''),
     )
+    try {
+      const playlists = await spotify.ownedPlaylists()
+      setSources(
+        playlists.filter(
+          (item) =>
+            !managed.some(
+              (relationship) => relationship.destinationId === item.id,
+            ),
+        ),
+      )
+    } catch (err) {
+      setSources([])
+      setError(
+        `Could not load source playlists: ${message(err)}. Saved relationships are still available for inspection.`,
+      )
+    }
   }, [storage, spotify])
 
   useEffect(() => {
@@ -207,6 +232,11 @@ export function Sync({
     signal?: AbortSignal,
   ) {
     if (!service) return
+    setInspections((previous) => {
+      const next = { ...previous }
+      delete next[id]
+      return next
+    })
     if (
       !hasLibraryReadScope &&
       relationships.find((item) => item.id === id)?.sourceId === LIKED_SONGS_ID
@@ -228,7 +258,15 @@ export function Sync({
       onProgress: setProgress,
     })
     setResults((previous) => ({ ...previous, [id]: next }))
+    onResult?.(next)
     await loadDetails()
+  }
+  async function inspect(id: string, signal: AbortSignal) {
+    if (!storage || !spotify) return
+    setSelectedId(id)
+    setProgress('Reading destination and recovery record…')
+    const details = await inspectSync(storage, id, { spotify, signal })
+    setInspections((previous) => ({ ...previous, [id]: details }))
   }
   async function create() {
     if (
@@ -298,7 +336,7 @@ export function Sync({
                 setProgress('Stopping safely…')
               }}
             >
-              Cancel refresh
+              Cancel operation
             </button>
           )}
         </div>
@@ -449,7 +487,10 @@ export function Sync({
                         {item.sourceId === LIKED_SONGS_ID &&
                         !hasLibraryReadScope
                           ? 'Permission needed'
-                          : (results[item.id]?.status ?? 'Ready')}
+                          : (results[item.id]?.status ??
+                            (pendingIds.has(item.destinationId)
+                              ? 'Pending verification'
+                              : 'Ready'))}
                       </td>
                       <td>
                         <button
@@ -461,17 +502,33 @@ export function Sync({
                         </button>{' '}
                         <button
                           className="button button--secondary"
+                          disabled={busy}
+                          onClick={() =>
+                            void action(
+                              (signal) => inspect(item.id, signal),
+                              true,
+                            )
+                          }
+                        >
+                          Inspect destination
+                        </button>{' '}
+                        <button
+                          className="button button--secondary"
                           disabled={
                             busy ||
                             (item.sourceId === LIKED_SONGS_ID &&
                               !hasLibraryReadScope)
                           }
                           onClick={() =>
-                            void action(
-                              (signal) =>
-                                refresh(item.id, undefined, undefined, signal),
-                              true,
-                            )
+                            void action((signal) => {
+                              setSelectedId(item.id)
+                              return refresh(
+                                item.id,
+                                undefined,
+                                undefined,
+                                signal,
+                              )
+                            }, true)
                           }
                         >
                           Refresh
@@ -537,6 +594,31 @@ export function Sync({
                 </p>
               )}
             </div>
+          )}
+          {(result?.status === 'partial' ||
+            result?.status === 'review' ||
+            result?.status === 'failed') && (
+            <button
+              className="button button--secondary"
+              disabled={busy}
+              onClick={() =>
+                void action((signal) => inspect(selected.id, signal), true)
+              }
+            >
+              Inspect destination
+            </button>
+          )}
+          {inspections[selected.id] && (
+            <InspectionDetails
+              key={selected.id}
+              inspection={inspections[selected.id]}
+            />
+          )}
+          {result?.report && (
+            <RunDiagnostics
+              key={`${selected.id}:${result.report.stage}:${result.report.rows.length}:${result.report.batches.attempted}`}
+              report={result.report}
+            />
           )}
           {result?.review && (
             <div className="panel stack" role="alert">

@@ -24,9 +24,10 @@ export function Privacy() {
         <p>
           IndexedDB holds account-specific playlist IDs and names, exclusions,
           alternative choices, verified track ordering, incomplete write records
-          and up to 250 activity entries. Downloaded JSON backups contain
-          configuration and track IDs. Store them wherever you keep your private
-          files.
+          and up to 250 activity entries. Sync history keeps counts and error
+          summaries. Detailed track decisions are held in memory and can be
+          downloaded as a CSV. Downloaded JSON backups contain configuration and
+          track IDs. Store them wherever you keep your private files.
         </p>
         <h2>Hosting</h2>
         <p>

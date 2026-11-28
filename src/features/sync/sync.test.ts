@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LIKED_SONGS_ID,
+  SpotifyError,
   type Playlist,
   type PlaylistRead,
   type Spotify,
@@ -150,6 +151,33 @@ describe('clean playlist sync', () => {
     expect(await refresh()).toMatchObject({
       status: 'success',
       counts: { tracks: 3, skipped: 3, excluded: 1 },
+      report: {
+        stage: 'complete',
+        sourceTotal: 7,
+        expectedCount: 3,
+        destination: { count: 3, freshness: 'final', verified: true },
+        batches: { total: 1, attempted: 1, acknowledged: 1, reconciled: 0 },
+        rows: [
+          {
+            position: 1,
+            trackId: b.id,
+            outputId: b.id,
+            disposition: 'included',
+            name: b.name,
+            artist: 'Artist',
+          },
+          {
+            position: 2,
+            trackId: explicit.id,
+            disposition: 'excluded-explicit',
+          },
+          { position: 3, trackId: a.id, disposition: 'included' },
+          { position: 4, trackId: b.id, disposition: 'included' },
+          { position: 5, disposition: 'skipped-non-track' },
+          { position: 6, disposition: 'skipped-missing-explicit' },
+          { position: 7, disposition: 'skipped-unavailable' },
+        ],
+      },
     })
     expect(mock.destination()).toEqual([b.uri, a.uri, b.uri])
     expect(mock.api.append).toHaveBeenCalledExactlyOnceWith(
@@ -158,7 +186,13 @@ describe('clean playlist sync', () => {
       undefined,
     )
     expect(mock.api.replace).not.toHaveBeenCalled()
-    expect((await refresh()).status).toBe('no-change')
+    expect(await refresh()).toMatchObject({
+      status: 'no-change',
+      report: {
+        destination: { count: 3, freshness: 'initial', verified: true },
+        batches: { total: 0, attempted: 0, acknowledged: 0, reconciled: 0 },
+      },
+    })
     expect(mock.api.append).toHaveBeenCalledTimes(1)
     expect(await storage.getOperation(destinationId)).toBeUndefined()
     expect((await storage.getSyncState(destinationId))?.mappings).toEqual([
@@ -524,7 +558,30 @@ describe('clean playlist sync', () => {
     mock.api.append
       .mockImplementationOnce(append)
       .mockRejectedValueOnce(new Error('Connection lost'))
-    expect((await refresh()).status).toBe('partial')
+    expect(await refresh()).toMatchObject({
+      status: 'partial',
+      report: {
+        stage: 'reconciling',
+        sourceTotal: 135,
+        expectedCount: 135,
+        destination: {
+          count: 100,
+          freshness: 'reconciliation',
+          verified: false,
+        },
+        batches: {
+          current: 2,
+          total: 2,
+          attempted: 2,
+          acknowledged: 1,
+          reconciled: 0,
+        },
+        issue: {
+          message: 'Spotify did not confirm the write.',
+          reconciliation: { message: expect.stringContaining('did not match') },
+        },
+      },
+    })
     expect(mock.api.append.mock.calls.map(([, batch]) => batch.length)).toEqual(
       [100, 35],
     )
@@ -544,6 +601,146 @@ describe('clean playlist sync', () => {
     expect(await storage.getOperation(destinationId)).toBeUndefined()
   })
 
+  it('keeps the original write error separate from a failed reconciliation and logs aggregates only', async () => {
+    const secret = 'Bearer do-not-log-this'
+    const songs = Array.from({ length: 101 }, (_, index) => track(index + 1))
+    await create(songs)
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append
+      .mockImplementationOnce(append)
+      .mockImplementationOnce(async () => {
+        mock.api.readPlaylist.mockRejectedValueOnce(
+          new SpotifyError(secret, 503),
+        )
+        throw new SpotifyError(secret, 429, 'RATE_LIMITED', 20)
+      })
+    const result = await refresh()
+    expect(result).toMatchObject({
+      status: 'partial',
+      report: {
+        stage: 'reconciling',
+        destination: {
+          count: 0,
+          freshness: 'initial',
+          verified: false,
+          mayBeStale: true,
+        },
+        issue: {
+          status: 429,
+          reason: 'RATE_LIMITED',
+          retryAfterSeconds: 20,
+          reconciliation: { status: 503 },
+        },
+        batches: { total: 2, attempted: 2, acknowledged: 1, reconciled: 0 },
+      },
+    })
+    expect(JSON.stringify(result)).not.toContain(secret)
+    const activity = await storage.listActivity()
+    expect(activity[0]).toMatchObject({
+      counts: {
+        sourceTotal: 101,
+        expectedTracks: 101,
+        observedTracks: 0,
+        batchesPlanned: 2,
+        batchesAttempted: 2,
+        batchesAcknowledged: 1,
+        batchesReconciled: 0,
+      },
+      message: expect.stringMatching(/HTTP 429.*HTTP 503/),
+    })
+    expect(activity[0].counts).not.toHaveProperty('verifiedTracks')
+    expect(JSON.stringify(activity)).not.toContain(secret)
+    expect(JSON.stringify(activity)).not.toContain(songs[0].name)
+    expect(JSON.stringify(activity)).not.toContain(songs[0].id)
+  })
+
+  it('reports early failure and retains undecided occurrences when planning is interrupted', async () => {
+    const missing = await refresh()
+    expect(missing).toMatchObject({
+      status: 'failed',
+      report: { stage: 'guarding', rows: [] },
+    })
+    expect(missing.report?.destination).toBeUndefined()
+    expect(missing.report?.sourceTotal).toBeUndefined()
+    await create([a, explicit, b])
+    await service.setAlternatives(destinationId, true)
+    mock.api.search.mockRejectedValueOnce(
+      new SpotifyError('Sensitive request details', 429, 'QUOTA_EXCEEDED'),
+    )
+    const interrupted = await refresh()
+    expect(interrupted).toMatchObject({
+      status: 'failed',
+      report: {
+        stage: 'planning',
+        sourceTotal: 3,
+        issue: {
+          status: 429,
+          reason: 'QUOTA_EXCEEDED',
+          message: expect.stringContaining('quota is exhausted'),
+        },
+        rows: [
+          { position: 1, disposition: 'included' },
+          { position: 2, disposition: 'unprocessed' },
+          { position: 3, disposition: 'unprocessed' },
+        ],
+      },
+    })
+    expect(interrupted.report?.expectedCount).toBeUndefined()
+    expect(mock.api.append).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes unusable successful read responses from unconfirmed writes', async () => {
+    await create([a])
+    mock.api.readPlaylist.mockRejectedValueOnce(
+      new SpotifyError('Raw read body', 200),
+    )
+    expect(await refresh()).toMatchObject({
+      status: 'failed',
+      report: {
+        stage: 'reading-source',
+        issue: {
+          status: 200,
+          message: expect.stringContaining('verify the data'),
+        },
+      },
+    })
+    mock.api.append.mockImplementationOnce(async () => {
+      mock.api.readPlaylist.mockRejectedValueOnce(
+        new SpotifyError('Raw reconciliation body', 200),
+      )
+      throw new SpotifyError('Raw write body', 201)
+    })
+    expect(await refresh()).toMatchObject({
+      status: 'partial',
+      report: {
+        issue: {
+          status: 201,
+          message: 'Spotify did not confirm the write.',
+          reconciliation: {
+            status: 200,
+            message: expect.stringContaining('verify the data'),
+          },
+        },
+      },
+    })
+  })
+
+  it('reports a local save failure after separately verifying the destination', async () => {
+    await create([a])
+    vi.spyOn(storage, 'commitSyncState').mockRejectedValueOnce(
+      new Error('Database error with arbitrary contents'),
+    )
+    expect(await refresh()).toMatchObject({
+      status: 'partial',
+      message: expect.stringContaining('this browser could not save'),
+      report: {
+        stage: 'saving',
+        destination: { count: 1, freshness: 'final', verified: true },
+      },
+    })
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+  })
+
   it('reconciles an applied write with a lost response without replaying it', async () => {
     await create([a])
     const append = mock.api.append.getMockImplementation()!
@@ -551,7 +748,13 @@ describe('clean playlist sync', () => {
       await append(id, uris)
       throw new Error('Response lost')
     })
-    expect((await refresh()).status).toBe('success')
+    expect(await refresh()).toMatchObject({
+      status: 'success',
+      report: {
+        batches: { total: 1, attempted: 1, acknowledged: 0, reconciled: 1 },
+        destination: { count: 1, freshness: 'final', verified: true },
+      },
+    })
     expect(mock.api.append).toHaveBeenCalledTimes(1)
     expect(mock.destination()).toEqual([a.uri])
   })
@@ -567,7 +770,13 @@ describe('clean playlist sync', () => {
       mock.write(id, [a, c])
       return snapshot
     })
-    expect((await refresh()).status).toBe('partial')
+    expect(await refresh()).toMatchObject({
+      status: 'partial',
+      report: {
+        stage: 'verifying-destination',
+        destination: { count: 2, freshness: 'final', verified: false },
+      },
+    })
     expect(await storage.getSyncState(destinationId)).toEqual(previous)
     expect(await storage.getOperation(destinationId)).toBeDefined()
     expect(await refresh()).toMatchObject({
@@ -587,7 +796,19 @@ describe('clean playlist sync', () => {
     })
     expect(
       await service.refresh(destinationId, { signal: controller.signal }),
-    ).toMatchObject({ status: 'cancelled' })
+    ).toMatchObject({
+      status: 'cancelled',
+      report: {
+        stage: 'writing',
+        destination: {
+          count: 0,
+          freshness: 'initial',
+          verified: false,
+          mayBeStale: true,
+        },
+        batches: { attempted: 1, acknowledged: 0 },
+      },
+    })
     expect(await storage.getOperation(destinationId)).toBeDefined()
     expect(await storage.getSyncState(destinationId)).toBeUndefined()
     expect((await refresh()).status).toBe('no-change')

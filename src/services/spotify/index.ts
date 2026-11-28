@@ -3,7 +3,7 @@ import { SPOTIFY_API_URL, SpotifyClient } from './client'
 import { SpotifyError } from './errors'
 
 export { SpotifyAuth } from './auth'
-export { SpotifyError } from './errors'
+export { SpotifyError, type SpotifyLimitReason } from './errors'
 
 export const PLAYLIST_WRITE_LIMIT = 100
 export const LIKED_SONGS_ID = 'library:liked-songs'
@@ -333,18 +333,17 @@ export class SpotifyService implements Spotify {
         'The playlist write contains an invalid Spotify track URI.',
       )
     }
-    const data = asObject(
-      await this.client.json(
-        '/v1/playlists/' + pathId(id) + '/items',
-        method,
-        { uris },
-        signal,
-      ),
+    const response = await this.client.jsonWithStatus(
+      '/v1/playlists/' + pathId(id) + '/items',
+      method,
+      { uris },
+      signal,
     )
-    const snapshot = string(data?.snapshot_id)
+    const snapshot = string(asObject(response.data)?.snapshot_id)
     if (!snapshot)
       throw new SpotifyError(
         'Spotify did not confirm the write. Refresh the playlist before trying again.',
+        response.status,
       )
     return snapshot
   }

@@ -149,3 +149,38 @@ table,
     margin-left: 0;
   }
 }
+
+.history-entry .history-playlist {
+  color: #e3eddc;
+  font-weight: 600;
+}
+.history-entry > a {
+  margin-top: 0.75rem;
+}
+
+.history-counts {
+  margin: 0.75rem 0;
+}
+.history-counts summary {
+  cursor: pointer;
+}
+.history-counts dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.35rem 1.25rem;
+  margin-bottom: 0;
+}
+.history-counts dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block: 0.25rem;
+  border-bottom: 1px solid var(--line);
+}
+.history-counts dt {
+  color: #bcc4b7;
+}
+.history-counts dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}

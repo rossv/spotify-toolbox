@@ -18,6 +18,12 @@ A personal playlist workspace built with React, TypeScript and Vite for [GitHub 
 - **Managing changes** lets you exclude or restore tracks and review substitutions. A complete removal from a verified destination can become an exclusion. Ambiguous differences, large removals, missing baselines and uncertain writes may require review. An accepted repair can remove manual additions from the destination. Avoid editing the same playlist elsewhere during a refresh.
 - **Activity and backup** are local to the Spotify account and browser origin. Export configuration in Settings before switching browsers or clearing data. Restore validates ownership and makes imported baselines stale until verified. Clear local data in Settings to remove that account’s configuration and history.
 
+## Investigate a partial clean sync
+
+Open **Clean playlist sync**, choose **Manage** for the existing clean copy, and select **Inspect destination**. Use the same browser and Spotify account that ran the sync. Inspection reads the current destination and compares it with the ordered target saved before the interrupted write. Missing, extra and out-of-order items can explain a discrepancy even when two counts match. An older run may have no recorded source count or filtering breakdown.
+
+After a new refresh, the run report shows the source count, expected clean count, last observed destination count, and how far the writes progressed, when those values are known. Review the decisions for individual source occurrences or download the CSV before closing the tab. An explicit track filtered by your rules is an expected omission. A partial status means the sync has a write record and did not finish verification. Check the stage and error in **Activity** before refreshing the same relationship to reconcile it.
+
 ## Run locally
 
 Requires Node.js 24 and npm. From a clean checkout run:

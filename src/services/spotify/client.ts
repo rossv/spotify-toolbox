@@ -1,5 +1,5 @@
 import type { SpotifyCredentials } from './auth'
-import { SpotifyError } from './errors'
+import { SpotifyError, type SpotifyLimitReason } from './errors'
 
 export const SPOTIFY_API_URL = 'https://api.spotify.com'
 
@@ -8,26 +8,52 @@ const errorMessages: Record<number, string> = {
   401: 'The Spotify session expired. Connect again if the problem persists.',
   403: 'Spotify denied access. Check playlist ownership, app access, and the app owner’s Premium subscription.',
   404: 'Spotify could not find that playlist or track, or it is unavailable.',
-  429: 'Spotify is rate limiting requests. Wait and try again.',
 }
 
 function pause(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function retryDelay(response: Response): number {
+interface RateLimit {
+  until: number
+  reason: SpotifyLimitReason
+  hasRetryAfter: boolean
+}
+
+function rateLimitError(limit: RateLimit): SpotifyError {
+  const retryAfterSeconds = limit.hasRetryAfter
+    ? Math.max(0, Math.ceil((limit.until - Date.now()) / 1000))
+    : undefined
+  const message =
+    limit.reason === 'QUOTA_EXCEEDED'
+      ? 'The Spotify developer account’s API quota is exhausted.'
+      : 'Spotify is rate limiting requests.'
+  const action = retryAfterSeconds
+    ? ' Retry in about ' + retryAfterSeconds + ' seconds.'
+    : ' Try again later.'
+  return new SpotifyError(
+    message + action,
+    429,
+    limit.reason,
+    retryAfterSeconds,
+  )
+}
+
+function retryDelay(response: Response): number | undefined {
   const value = response.headers.get('Retry-After')?.trim()
-  if (!value) return 1_000
-  const seconds = Number(value)
-  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000)
+  if (!value) return undefined
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value)
+    return Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : undefined
+  }
   const timestamp = Date.parse(value)
   return Number.isFinite(timestamp)
     ? Math.max(0, timestamp - Date.now())
-    : 1_000
+    : undefined
 }
 
 export class SpotifyClient {
-  private rateLimitedUntil = 0
+  private rateLimit?: RateLimit
 
   constructor(
     private readonly credentials: SpotifyCredentials,
@@ -41,6 +67,15 @@ export class SpotifyClient {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    return (await this.jsonWithStatus(path, method, body, signal)).data
+  }
+
+  async jsonWithStatus(
+    path: string,
+    method: 'GET' | 'POST' | 'PUT' = 'GET',
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ data: unknown; status: number }> {
     const url = new URL(path, SPOTIFY_API_URL)
     if (
       url.origin !== SPOTIFY_API_URL ||
@@ -57,9 +92,16 @@ export class SpotifyClient {
     for (;;) {
       signal?.throwIfAborted()
       // Keep reads bounded, and avoid new requests before an observed Retry-After time.
-      const remaining = this.rateLimitedUntil - Date.now()
-      if (remaining > 10_000 || (method !== 'GET' && remaining > 0)) {
-        throw new SpotifyError(errorMessages[429], 429)
+      const limit = this.rateLimit
+      const remaining = limit ? limit.until - Date.now() : 0
+      if (
+        limit &&
+        remaining > 0 &&
+        (remaining > 10_000 ||
+          method !== 'GET' ||
+          limit.reason === 'QUOTA_EXCEEDED')
+      ) {
+        throw rateLimitError(limit)
       }
       if (remaining > 0) await this.wait(remaining)
       signal?.throwIfAborted()
@@ -95,12 +137,13 @@ export class SpotifyClient {
 
       if (response.ok) {
         try {
-          return await response.json()
+          return { data: await response.json(), status: response.status }
         } catch {
           throw new SpotifyError(
             method === 'GET'
               ? 'Spotify returned an unreadable response.'
               : 'Spotify did not confirm the write. Refresh the playlist before trying again.',
+            response.status,
           )
         }
       }
@@ -119,24 +162,30 @@ export class SpotifyClient {
           reason?: unknown
           error?: { reason?: unknown }
         } | null
-        const delay = retryDelay(response)
-        this.rateLimitedUntil = Math.max(
-          this.rateLimitedUntil,
-          Date.now() + delay,
-        )
-        if (
-          payload?.reason === 'QUOTA_EXCEEDED' ||
-          payload?.error?.reason === 'QUOTA_EXCEEDED'
-        ) {
-          throw new SpotifyError(
-            'The Spotify developer account’s API quota is exhausted. Try again later.',
-            429,
-          )
+        const retryAfter = retryDelay(response)
+        const delay = retryAfter ?? 1_000
+        const limit: RateLimit = {
+          until: Date.now() + delay,
+          hasRetryAfter: retryAfter !== undefined,
+          reason:
+            payload?.reason === 'QUOTA_EXCEEDED' ||
+            payload?.error?.reason === 'QUOTA_EXCEEDED'
+              ? 'QUOTA_EXCEEDED'
+              : 'RATE_LIMITED',
         }
-        if (method === 'GET' && retries < 2 && delay <= 10_000) {
+        if (!this.rateLimit || limit.until >= this.rateLimit.until) {
+          this.rateLimit = limit
+        }
+        if (
+          limit.reason === 'RATE_LIMITED' &&
+          method === 'GET' &&
+          retries < 2 &&
+          delay <= 10_000
+        ) {
           retries++
           continue
         }
+        throw rateLimitError(limit)
       }
 
       if (method === 'GET' && response.status >= 500 && retries < 2) {

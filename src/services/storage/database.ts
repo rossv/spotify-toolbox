@@ -334,6 +334,14 @@ export class AccountStorage {
     )
   }
 
+  async pendingDestinationIds(): Promise<string[]> {
+    const keys = await this.db.operations
+      .where('accountId')
+      .equals(this.accountId)
+      .primaryKeys()
+    return keys.map(([, destinationId]) => destinationId)
+  }
+
   async getOperation(destinationId: string): Promise<Operation | undefined> {
     const entry = await this.db.operations.get(this.key(destinationId))
     return entry && unscoped(entry)

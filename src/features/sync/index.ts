@@ -1,6 +1,7 @@
 import {
   LIKED_SONGS_ID,
   PLAYLIST_WRITE_LIMIT,
+  SpotifyError,
   type Account,
   type Playlist,
   type PlaylistRead,
@@ -25,6 +26,12 @@ import {
   type SyncReview,
 } from './reconciliation'
 
+import {
+  syncStageLabels,
+  type SyncReportCause,
+  type SyncRunReport,
+} from './report'
+
 export type { AlternativeReview, ReviewReason, SyncReview }
 
 export interface SyncRefreshOptions {
@@ -42,6 +49,7 @@ export interface SyncResult {
   counts?: Record<string, number>
   review?: SyncReview
   alternatives?: AlternativeReview[]
+  report?: SyncRunReport
 }
 
 const batchLimit = PLAYLIST_WRITE_LIMIT
@@ -76,7 +84,11 @@ function errorMessage(error: unknown): string {
   if (error instanceof SyncError) return error.message
   const status =
     error instanceof Error && 'status' in error ? error.status : undefined
+  if (error instanceof SpotifyError && error.reason === 'QUOTA_EXCEEDED')
+    return 'The Spotify developer account’s API quota is exhausted. Try again later.'
   switch (status) {
+    case 400:
+      return 'Spotify rejected the request. Check the playlist or track details.'
     case 401:
       return 'Spotify sign-in expired. Reconnect your account and try again.'
     case 403:
@@ -88,8 +100,73 @@ function errorMessage(error: unknown): string {
     case 429:
       return 'Spotify is rate limiting requests. Try again after the limit resets.'
     default:
+      if (typeof status === 'number' && status >= 200 && status < 300)
+        return 'Spotify returned a response that could not be used to verify the data.'
+      if (typeof status === 'number' && status >= 500 && status <= 599)
+        return 'Spotify reported a server error. Try again when the service recovers.'
       return 'Sync could not complete. Check Spotify availability and your connection, then refresh again.'
   }
+}
+
+function describeIssue(
+  error: unknown,
+  unconfirmedWrite = false,
+): SyncReportCause {
+  if (!(error instanceof SpotifyError)) {
+    return {
+      message: unconfirmedWrite
+        ? 'Spotify did not confirm the write.'
+        : errorMessage(error),
+    }
+  }
+  const { status, reason, retryAfterSeconds } = error
+  const issue: SyncReportCause = {
+    message:
+      unconfirmedWrite &&
+      (status === undefined || (status >= 200 && status < 300))
+        ? 'Spotify did not confirm the write.'
+        : errorMessage(error),
+  }
+  if (
+    status !== undefined &&
+    Number.isInteger(status) &&
+    status >= 100 &&
+    status <= 599
+  )
+    issue.status = status
+  if (reason === 'RATE_LIMITED' || reason === 'QUOTA_EXCEEDED')
+    issue.reason = reason
+  if (
+    retryAfterSeconds !== undefined &&
+    Number.isFinite(retryAfterSeconds) &&
+    retryAfterSeconds >= 0
+  )
+    issue.retryAfterSeconds = retryAfterSeconds
+  return issue
+}
+
+function activityCounts(
+  report: SyncRunReport,
+  counts?: Record<string, number>,
+) {
+  const aggregate: Record<string, number> = {
+    ...counts,
+    batchesAttempted: report.batches.attempted,
+    batchesAcknowledged: report.batches.acknowledged,
+    batchesReconciled: report.batches.reconciled,
+  }
+  if (report.batches.total !== undefined)
+    aggregate.batchesPlanned = report.batches.total
+  if (report.sourceTotal !== undefined)
+    aggregate.sourceTotal = report.sourceTotal
+  if (report.expectedCount !== undefined)
+    aggregate.expectedTracks = report.expectedCount
+  if (report.destination) {
+    aggregate.observedTracks = report.destination.count
+    if (report.destination.verified)
+      aggregate.verifiedTracks = report.destination.count
+  }
+  return aggregate
 }
 
 function requireOwner(playlist: Playlist, id: string, account: Account): void {
@@ -340,7 +417,13 @@ export class SyncService {
     let destinationId: string | undefined
     let operationRecorded = false
     let result: SyncResult
+    const report: SyncRunReport = {
+      stage: 'guarding',
+      batches: { attempted: 0, acknowledged: 0, reconciled: 0 },
+      rows: [],
+    }
     try {
+      options.signal?.throwIfAborted()
       const beforeLock = await this.storage.getManagedPlaylist(id)
       if (!beforeLock)
         throw new SyncError('This relationship no longer exists.')
@@ -355,13 +438,22 @@ export class SyncService {
           operationRecorded = Boolean(
             await this.storage.getOperation(lockedDestination),
           )
-          return this.run(relationship, options, () => {
+          return this.run(relationship, options, report, () => {
             operationRecorded = true
           })
         },
       )
     } catch (error) {
       const cancelled = options.signal?.aborted
+      if (!cancelled) {
+        report.issue ??=
+          report.stage === 'saving' && !(error instanceof SyncError)
+            ? {
+                message:
+                  'The destination was verified, but this browser could not save the sync state. Refresh again to recover.',
+              }
+            : describeIssue(error)
+      }
       result = {
         relationshipId: id,
         status: cancelled
@@ -373,22 +465,38 @@ export class SyncService {
           ? operationRecorded
             ? 'Refresh stopped. Spotify will be checked against the write journal at the next refresh.'
             : 'Refresh cancelled.'
-          : errorMessage(error),
+          : (report.issue?.message ?? errorMessage(error)),
       }
     }
+    const cause = report.issue
+    const writeStatus =
+      cause?.status === undefined ? '' : ` (HTTP ${cause.status})`
+    const reconciliation = cause?.reconciliation
+    const readStatus =
+      reconciliation?.status === undefined
+        ? ''
+        : ` (HTTP ${reconciliation.status})`
+    const activityMessage =
+      report.stage === 'complete'
+        ? result.message
+        : `${syncStageLabels[report.stage]}. ${result.message}${writeStatus}${
+            reconciliation
+              ? ` Follow-up read: ${reconciliation.message}${readStatus}`
+              : ''
+          }`
     await this.storage
       .addActivity({
         kind: 'sync',
         status: result.status,
         destinationId,
         relationshipId: id,
-        counts: result.counts,
-        message: result.message,
+        counts: activityCounts(report, result.counts),
+        message: activityMessage,
       })
       .catch(() => {
         /* A history error must not change the verified sync outcome. */
       })
-    return result
+    return { ...result, report }
   }
 
   private async run(
@@ -399,6 +507,7 @@ export class SyncService {
       reviewToken,
       onProgress,
     }: SyncRefreshOptions,
+    report: SyncRunReport,
     record: () => void,
   ): Promise<SyncResult> {
     const { id, sourceId, destinationId } = relationship
@@ -430,16 +539,32 @@ export class SyncService {
       )
     }
 
+    report.stage = 'reading-source'
     onProgress?.(
       librarySource
         ? 'Reading Liked Songs and destination playlist'
         : 'Reading source and destination playlists',
     )
     const source = await this.readSource(sourceId, account, signal)
+    report.sourceTotal = source.items.length
+    report.rows = source.items.map(({ track, uri }, index) => ({
+      position: index + 1,
+      disposition: 'unprocessed',
+      name: track?.name,
+      artist: track?.artists.join(', '),
+      trackId: trackIdFromUri(uri ?? ''),
+    }))
+    report.stage = 'reading-destination'
     const destination = await this.api.readPlaylist(destinationId, signal)
     requireOwner(destination.playlist, destinationId, account)
     const before = itemUris(destination)
+    report.destination = {
+      count: before.length,
+      freshness: 'initial',
+      verified: false,
+    }
 
+    report.stage = 'planning'
     const baseline = await this.storage.getSyncState(id)
     const token = JSON.stringify([
       id,
@@ -488,35 +613,46 @@ export class SyncService {
       entries.push(entry)
       decisions.set(entry.originalId, entries)
     }
-    const selected = new Map<string, string | undefined>()
+    const selected = new Map<string, { uri?: string; needsReview: boolean }>()
     let mappings: SyncState['mappings'] = []
     let skipped = 0
     let excluded = 0
     let replaced = 0
     if (relationship.alternativesEnabled)
       onProgress?.('Checking clean alternatives')
-    for (const item of source.items) {
+    for (const [index, item] of source.items.entries()) {
       signal?.throwIfAborted()
+      const row = report.rows[index]
       const track = item.track
-      const originalId = trackIdFromUri(item.uri ?? '')
-      if (
-        !track ||
-        !originalId ||
-        !track.available ||
-        track.explicit === null
-      ) {
+      const originalId = row.trackId
+      if (!track || !originalId) {
         skipped++
+        row.disposition = 'skipped-non-track'
+        continue
+      }
+      if (!track.available) {
+        skipped++
+        row.disposition = 'skipped-unavailable'
+        continue
+      }
+      if (track.explicit === null) {
+        skipped++
+        row.disposition = 'skipped-missing-explicit'
         continue
       }
       if (excludedOriginals.has(originalId)) {
+        row.disposition = 'excluded-original'
         excluded++
         continue
       }
       if (!track.explicit) {
+        row.disposition = 'included'
+        row.outputId = originalId
         mappings.push({ originalId, uri: item.uri! })
         continue
       }
       if (!relationship.alternativesEnabled) {
+        row.disposition = 'excluded-explicit'
         excluded++
         continue
       }
@@ -528,19 +664,30 @@ export class SyncService {
           excludedCandidates,
           signal,
         )
-        selected.set(originalId, alternative.selected?.uri)
+        selected.set(originalId, {
+          uri: alternative.selected?.uri,
+          needsReview: Boolean(alternative.review),
+        })
         if (alternative.review)
           alternatives.push({
             ...alternative.review,
             original: { ...alternative.review.original, id: originalId },
           })
       }
-      const uri = selected.get(originalId)
+      const { uri, needsReview } = selected.get(originalId)!
       if (uri) {
+        row.disposition = 'substituted'
+        row.outputId = trackIdFromUri(uri)
         replaced++
         mappings.push({ originalId, uri })
-      } else excluded++
+      } else {
+        row.disposition = needsReview
+          ? 'alternative-review'
+          : 'no-clean-alternative'
+        excluded++
+      }
     }
+    report.expectedCount = mappings.length
 
     let inferred: string[] = []
     let acceptedRemovals = false
@@ -570,7 +717,18 @@ export class SyncService {
       if (trackIdFromUri(uri) !== originalId) replaced--
       return false
     })
+    for (const row of report.rows) {
+      if (row.trackId && withoutInferred.has(row.trackId) && row.outputId) {
+        row.disposition = 'excluded-inferred'
+        delete row.outputId
+      }
+    }
     const desired = mappings.map(({ uri }) => uri)
+    report.expectedCount = desired.length
+    const replaces = !sameSequence(before, desired.slice(0, before.length))
+    report.batches.total = replaces
+      ? Math.max(1, Math.ceil(desired.length / batchLimit))
+      : Math.ceil((desired.length - before.length) / batchLimit)
     const unchanged = sameSequence(before, desired)
     if (!unchanged && recovery !== 'repair' && !acceptedRemovals) {
       if (baseline?.stale || (!baseline && !pending && before.length))
@@ -594,15 +752,22 @@ export class SyncService {
         await this.verifySource(source.playlist, account, signal)
       const currentDestination = await this.api.playlist(destinationId, signal)
       requireOwner(currentDestination, destinationId, account)
-      if (currentDestination.snapshotId !== snapshot)
+      if (currentDestination.snapshotId !== snapshot) {
+        if (report.destination) {
+          report.destination.verified = false
+          report.destination.mayBeStale = true
+        }
         throw new SyncError(
           'The destination changed during refresh. Refresh again to inspect its latest contents.',
         )
+      }
     }
     // The saved-tracks API has no snapshot endpoint. Re-read the library at the
     // write boundary and after verification, and keep destination checks per batch.
+    report.stage = 'preflight'
     if (librarySource) onProgress?.('Checking that Liked Songs is unchanged')
     await check({ verifyLibrary: true })
+    if (unchanged) report.destination.verified = true
     let rulesVersion = relationship.rulesVersion
     if (inferred.length) {
       await this.storage.putExclusions(
@@ -624,6 +789,8 @@ export class SyncService {
     if (!unchanged) {
       onProgress?.('Updating destination playlist')
       const mutate = async (kind: 'replace' | 'append', batch: string[]) => {
+        report.stage = 'writing'
+        report.batches.current = report.batches.attempted + 1
         await check()
         const expected = kind === 'append' ? [...actual, ...batch] : batch
         await this.storage.putOperation({
@@ -636,20 +803,51 @@ export class SyncService {
         })
         record()
         signal?.throwIfAborted()
+        report.batches.attempted++
+        if (report.destination) report.destination.mayBeStale = true
         try {
           snapshot = await this.api[kind](destinationId, batch, signal)
+          report.batches.acknowledged++
         } catch (error) {
           if (signal?.aborted) throw error
-          const observed = await this.api.readPlaylist(destinationId, signal)
-          requireOwner(observed.playlist, destinationId, account)
-          if (!sameSequence(itemUris(observed), expected)) throw error
+          report.stage = 'reconciling'
+          const cause = describeIssue(error, true)
+          let observed: PlaylistRead
+          try {
+            observed = await this.api.readPlaylist(destinationId, signal)
+            requireOwner(observed.playlist, destinationId, account)
+            report.destination = {
+              count: observed.items.length,
+              freshness: 'reconciliation',
+              verified: false,
+            }
+          } catch (readError) {
+            report.issue = {
+              ...cause,
+              reconciliation: signal?.aborted
+                ? { message: 'The follow-up read was cancelled.' }
+                : describeIssue(readError),
+            }
+            throw error
+          }
+          if (!sameSequence(itemUris(observed), expected)) {
+            report.issue = {
+              ...cause,
+              reconciliation: {
+                message:
+                  'The follow-up read did not match the expected result of this batch.',
+              },
+            }
+            throw error
+          }
+          report.batches.reconciled++
           snapshot = observed.playlist.snapshotId
         }
         actual = expected
       }
 
       let offset = before.length
-      if (!sameSequence(before, desired.slice(0, before.length))) {
+      if (replaces) {
         const first = desired.slice(0, batchLimit)
         await mutate('replace', first)
         offset = first.length
@@ -657,9 +855,16 @@ export class SyncService {
       for (; offset < desired.length; offset += batchLimit) {
         await mutate('append', desired.slice(offset, offset + batchLimit))
       }
+      delete report.batches.current
+      report.stage = 'verifying-destination'
       onProgress?.('Verifying destination track order')
       const verified = await this.api.readPlaylist(destinationId, signal)
       requireOwner(verified.playlist, destinationId, account)
+      report.destination = {
+        count: verified.items.length,
+        freshness: 'final',
+        verified: false,
+      }
       if (
         verified.playlist.snapshotId !== snapshot ||
         !sameSequence(itemUris(verified), desired)
@@ -668,11 +873,14 @@ export class SyncService {
           'The destination does not match the expected track order. Refresh again to review the unfinished sync.',
         )
       }
+      report.destination.verified = true
+      report.stage = 'verifying-source'
       if (librarySource) onProgress?.('Verifying Liked Songs')
       await check({ verifyLibrary: true })
     }
 
     signal?.throwIfAborted()
+    report.stage = 'saving'
     await this.storage.commitSyncState(
       {
         relationshipId: id,
@@ -695,6 +903,7 @@ export class SyncService {
         (sum, [uri, count]) => sum + Math.max(0, count - (right.get(uri) ?? 0)),
         0,
       )
+    report.stage = 'complete'
     return {
       relationshipId: id,
       status: unchanged ? 'no-change' : 'success',

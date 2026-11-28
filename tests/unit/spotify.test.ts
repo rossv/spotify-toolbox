@@ -176,8 +176,52 @@ describe('Spotify API', () => {
     request.mockResolvedValueOnce(
       Response.json({ error: { reason: 'QUOTA_EXCEEDED' } }, { status: 429 }),
     )
-    await expect(api.me()).rejects.toThrow('quota is exhausted')
+    await expect(api.me()).rejects.toMatchObject({
+      message:
+        'The Spotify developer account’s API quota is exhausted. Try again later.',
+      reason: 'QUOTA_EXCEEDED',
+      status: 429,
+      retryAfterSeconds: undefined,
+    })
     expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns known rate-limit details and never replays the rejected write', async () => {
+    const { request, api } = harness()
+    request.mockResolvedValueOnce(
+      Response.json(
+        { error: { message: 'untrusted response text' } },
+        { status: 429, headers: { 'Retry-After': '90' } },
+      ),
+    )
+    for (let i = 0; i < 2; i++) {
+      await expect(api.append('list', [track.uri])).rejects.toMatchObject({
+        status: 429,
+        reason: 'RATE_LIMITED',
+        retryAfterSeconds: 90,
+        message:
+          'Spotify is rate limiting requests. Retry in about 90 seconds.',
+      })
+    }
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves the HTTP status when a successful response cannot confirm the write', async () => {
+    const { request, api } = harness()
+    request
+      .mockResolvedValueOnce(Response.json({}, { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        Response.json({ snapshot_id: 'added' }, { status: 201 }),
+      )
+    await expect(api.replace('list', [track.uri])).rejects.toMatchObject({
+      status: 200,
+    })
+    await expect(api.append('list', [track.uri])).rejects.toMatchObject({
+      status: 204,
+    })
+    await expect(api.append('list', [track.uri])).resolves.toBe('added')
+    expect(request).toHaveBeenCalledTimes(3)
   })
 
   it('submits each write once, surfaces uncertain results, and enforces size limits', async () => {
