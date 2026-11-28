@@ -46,7 +46,8 @@ export interface Operation {
 
 export interface ActivityInput {
   kind: 'import' | 'sync'
-  status: 'success' | 'no-change' | 'partial' | 'failed' | 'cancelled' | 'review'
+  status:
+    'success' | 'no-change' | 'partial' | 'failed' | 'cancelled' | 'review'
   destinationId?: string
   relationshipId?: string
   counts?: Readonly<Record<string, number>>

@@ -1,393 +1,619 @@
-import "fake-indexeddb/auto";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Playlist, PlaylistRead, Spotify, Track } from "../../services/spotify";
-import { AccountStorage, ToolboxDatabase } from "../../services/storage";
-import { SyncService } from "./index";
+import 'fake-indexeddb/auto'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+  Playlist,
+  PlaylistRead,
+  Spotify,
+  Track,
+} from '../../services/spotify'
+import { AccountStorage, ToolboxDatabase } from '../../services/storage'
+import { SyncService } from './index'
 
-const sourceId = "S".repeat(22);
-const destinationId = "D".repeat(22);
-const account = { id: "account", userId: "owner", name: "Test Account" };
+const sourceId = 'S'.repeat(22)
+const destinationId = 'D'.repeat(22)
+const account = { id: 'account', userId: 'owner', name: 'Test Account' }
 
 function track(n: number, overrides: Partial<Track> = {}): Track {
-  const id = n.toString().padStart(22, "0");
+  const id = n.toString().padStart(22, '0')
   return {
-    id, uri: "spotify:track:" + id, name: "Song " + n, artists: ["Artist"], album: "Album",
-    durationMs: 190_000, explicit: false, available: true, ...overrides,
-  };
+    id,
+    uri: 'spotify:track:' + id,
+    name: 'Song ' + n,
+    artists: ['Artist'],
+    album: 'Album',
+    durationMs: 190_000,
+    explicit: false,
+    available: true,
+    ...overrides,
+  }
 }
 
 function mockSpotify() {
-  let version = 0;
-  const playlists = new Map<string, PlaylistRead>();
-  const catalog = new Map<string, Track>();
-  const write = (id: string, tracks: readonly (Track | null)[], ownerId = account.userId) => {
-    const snapshotId = "snapshot" + ++version;
-    for (const item of tracks) if (item) catalog.set(item.uri, item);
+  let version = 0
+  const playlists = new Map<string, PlaylistRead>()
+  const catalog = new Map<string, Track>()
+  const write = (
+    id: string,
+    tracks: readonly (Track | null)[],
+    ownerId = account.userId,
+  ) => {
+    const snapshotId = 'snapshot' + ++version
+    for (const item of tracks) if (item) catalog.set(item.uri, item)
     playlists.set(id, {
-      playlist: { id, name: id === sourceId ? "Source" : "Destination", ownerId, snapshotId },
+      playlist: {
+        id,
+        name: id === sourceId ? 'Source' : 'Destination',
+        ownerId,
+        snapshotId,
+      },
       items: tracks.map((item) => ({ uri: item?.uri ?? null, track: item })),
-    });
-    return snapshotId;
-  };
+    })
+    return snapshotId
+  }
   const read = (id: string): PlaylistRead => {
-    const playlist = playlists.get(id);
-    if (!playlist) throw new Error("Unknown playlist");
-    return structuredClone(playlist);
-  };
+    const playlist = playlists.get(id)
+    if (!playlist) throw new Error('Unknown playlist')
+    return structuredClone(playlist)
+  }
   const change = (id: string, uris: readonly string[], append: boolean) => {
-    if (id !== destinationId) throw new Error("Unsafe write target");
-    if (uris.length > 100) throw new Error("Batch exceeds limit");
-    const tracks = uris.map((uri) => catalog.get(uri) ?? null);
-    if (tracks.some((item) => !item)) throw new Error("Missing track");
-    return write(id, [...(append ? read(id).items.map(({ track }) => track) : []), ...tracks]);
-  };
+    if (id !== destinationId) throw new Error('Unsafe write target')
+    if (uris.length > 100) throw new Error('Batch exceeds limit')
+    const tracks = uris.map((uri) => catalog.get(uri) ?? null)
+    if (tracks.some((item) => !item)) throw new Error('Missing track')
+    return write(id, [
+      ...(append ? read(id).items.map(({ track }) => track) : []),
+      ...tracks,
+    ])
+  }
   const api = {
     me: vi.fn(async () => account),
-    ownedPlaylists: vi.fn(async () => [...playlists.values()].map(({ playlist }) => playlist)),
+    ownedPlaylists: vi.fn(async () =>
+      [...playlists.values()].map(({ playlist }) => playlist),
+    ),
     playlist: vi.fn(async (id: string) => read(id).playlist),
     readPlaylist: vi.fn(async (id: string) => read(id)),
     createPlaylist: vi.fn(async (name: string): Promise<Playlist> => {
-      write(destinationId, []);
-      const result = playlists.get(destinationId)!.playlist;
-      result.name = name;
-      return { ...result };
+      write(destinationId, [])
+      const result = playlists.get(destinationId)!.playlist
+      result.name = name
+      return { ...result }
     }),
-    append: vi.fn(async (id: string, uris: readonly string[]) => change(id, uris, true)),
-    replace: vi.fn(async (id: string, uris: readonly string[]) => change(id, uris, false)),
+    append: vi.fn(async (id: string, uris: readonly string[]) =>
+      change(id, uris, true),
+    ),
+    replace: vi.fn(async (id: string, uris: readonly string[]) =>
+      change(id, uris, false),
+    ),
     search: vi.fn(async (): Promise<Track[]> => []),
     track: vi.fn(async (id: string): Promise<Track> => {
-      const result = catalog.get("spotify:track:" + id);
-      if (!result) throw new Error("Unknown track");
-      return result;
+      const result = catalog.get('spotify:track:' + id)
+      if (!result) throw new Error('Unknown track')
+      return result
     }),
-  } satisfies Spotify;
+  } satisfies Spotify
   return {
-    api, read, write,
-    register: (...tracks: Track[]) => tracks.forEach((item) => catalog.set(item.uri, item)),
+    api,
+    read,
+    write,
+    register: (...tracks: Track[]) =>
+      tracks.forEach((item) => catalog.set(item.uri, item)),
     destination: () => read(destinationId).items.map(({ uri }) => uri),
-  };
+  }
 }
 
-describe("clean playlist sync", () => {
-  let database: ToolboxDatabase;
-  let storage: AccountStorage;
-  let mock: ReturnType<typeof mockSpotify>;
-  let service: SyncService;
-  const a = track(1), b = track(2), c = track(3);
-  const explicit = track(4, { explicit: true });
+describe('clean playlist sync', () => {
+  let database: ToolboxDatabase
+  let storage: AccountStorage
+  let mock: ReturnType<typeof mockSpotify>
+  let service: SyncService
+  const a = track(1),
+    b = track(2),
+    c = track(3)
+  const explicit = track(4, { explicit: true })
   const create = async (tracks: (Track | null)[], ownerId?: string) => {
-    mock.write(sourceId, tracks, ownerId);
-    const relationship = await service.create(sourceId);
-    expect(relationship.destinationId).toBe(destinationId);
-    return relationship;
-  };
-  const refresh = () => service.refresh(destinationId);
+    mock.write(sourceId, tracks, ownerId)
+    const relationship = await service.create(sourceId)
+    expect(relationship.destinationId).toBe(destinationId)
+    return relationship
+  }
+  const refresh = () => service.refresh(destinationId)
 
   beforeEach(() => {
-    database = new ToolboxDatabase("sync-test-" + crypto.randomUUID());
-    storage = new AccountStorage(account.id, database);
-    mock = mockSpotify();
-    service = new SyncService(mock.api, storage);
-  });
+    database = new ToolboxDatabase('sync-test-' + crypto.randomUUID())
+    storage = new AccountStorage(account.id, database)
+    mock = mockSpotify()
+    service = new SyncService(mock.api, storage)
+  })
 
   afterEach(async () => {
-    await database.delete();
-  });
+    await database.delete()
+  })
 
-  it("creates a named destination, preserves order and duplicate occurrences, skips unsupported items, and avoids no-op writes", async () => {
-    const relationship = await create([b, explicit, a, b, null, track(5, { explicit: null }), track(6, { available: false })]);
-    expect(relationship.destinationName).toBe("Source (Clean)");
-    expect(await refresh()).toMatchObject({ status: "success", counts: { tracks: 3, skipped: 3, excluded: 1 } });
-    expect(mock.destination()).toEqual([b.uri, a.uri, b.uri]);
-    expect(mock.api.append).toHaveBeenCalledExactlyOnceWith(destinationId, [b.uri, a.uri, b.uri], undefined);
-    expect(mock.api.replace).not.toHaveBeenCalled();
-    expect((await refresh()).status).toBe("no-change");
-    expect(mock.api.append).toHaveBeenCalledTimes(1);
-    expect(await storage.getOperation(destinationId)).toBeUndefined();
+  it('creates a named destination, preserves order and duplicate occurrences, skips unsupported items, and avoids no-op writes', async () => {
+    const relationship = await create([
+      b,
+      explicit,
+      a,
+      b,
+      null,
+      track(5, { explicit: null }),
+      track(6, { available: false }),
+    ])
+    expect(relationship.destinationName).toBe('Source (Clean)')
+    expect(await refresh()).toMatchObject({
+      status: 'success',
+      counts: { tracks: 3, skipped: 3, excluded: 1 },
+    })
+    expect(mock.destination()).toEqual([b.uri, a.uri, b.uri])
+    expect(mock.api.append).toHaveBeenCalledExactlyOnceWith(
+      destinationId,
+      [b.uri, a.uri, b.uri],
+      undefined,
+    )
+    expect(mock.api.replace).not.toHaveBeenCalled()
+    expect((await refresh()).status).toBe('no-change')
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(await storage.getOperation(destinationId)).toBeUndefined()
     expect((await storage.getSyncState(destinationId))?.mappings).toEqual([
-      { originalId: b.id, uri: b.uri }, { originalId: a.id, uri: a.uri }, { originalId: b.id, uri: b.uri },
-    ]);
-  });
+      { originalId: b.id, uri: b.uri },
+      { originalId: a.id, uri: a.uri },
+      { originalId: b.id, uri: b.uri },
+    ])
+  })
 
-  it("writes nothing if source retrieval fails or ownership changes", async () => {
-    await create([a, b]);
-    mock.api.readPlaylist.mockRejectedValueOnce(new Error("Second page failed"));
-    expect((await refresh()).status).toBe("failed");
-    mock.write(sourceId, [a, b], "another-owner");
-    expect((await refresh()).status).toBe("failed");
-    mock.write(sourceId, [a, b]);
-    mock.write(destinationId, [], "another-owner");
-    expect((await refresh()).status).toBe("failed");
-    expect(mock.api.append).not.toHaveBeenCalled();
-    expect(mock.api.replace).not.toHaveBeenCalled();
-  });
+  it('writes nothing if source retrieval fails or ownership changes', async () => {
+    await create([a, b])
+    mock.api.readPlaylist.mockRejectedValueOnce(new Error('Second page failed'))
+    expect((await refresh()).status).toBe('failed')
+    mock.write(sourceId, [a, b], 'another-owner')
+    expect((await refresh()).status).toBe('failed')
+    mock.write(sourceId, [a, b])
+    mock.write(destinationId, [], 'another-owner')
+    expect((await refresh()).status).toBe('failed')
+    expect(mock.api.append).not.toHaveBeenCalled()
+    expect(mock.api.replace).not.toHaveBeenCalled()
+  })
 
-  it("applies source reorder/add/remove and removes independent destination additions", async () => {
-    await create([a, b, b]);
-    await refresh();
-    mock.write(destinationId, [a, b, b, c]);
-    mock.write(sourceId, [b, c, b]);
-    expect((await refresh()).status).toBe("success");
-    expect(mock.destination()).toEqual([b.uri, c.uri, b.uri]);
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-  });
+  it('applies source reorder/add/remove and removes independent destination additions', async () => {
+    await create([a, b, b])
+    await refresh()
+    mock.write(destinationId, [a, b, b, c])
+    mock.write(sourceId, [b, c, b])
+    expect((await refresh()).status).toBe('success')
+    expect(mock.destination()).toEqual([b.uri, c.uri, b.uri])
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+  })
 
-  it("persists destination removals as original exclusions across source changes and supports restore", async () => {
-    await create([a, b, a, c]);
-    await refresh();
-    mock.write(destinationId, [b, c]);
-    expect(await refresh()).toMatchObject({ status: "no-change", counts: { inferred: 1 } });
-    expect(await storage.listExclusions(destinationId)).toMatchObject([{ trackId: a.id, provenance: "inferred" }]);
-    mock.write(sourceId, [b, c]);
-    expect((await refresh()).status).toBe("no-change");
-    mock.write(sourceId, [a, b, c]);
-    expect((await refresh()).status).toBe("no-change");
-    await service.restore(destinationId, a.id);
-    expect((await refresh()).status).toBe("success");
-    expect(mock.destination()).toEqual([a.uri, b.uri, c.uri]);
-  });
+  it('persists destination removals as original exclusions across source changes and supports restore', async () => {
+    await create([a, b, a, c])
+    await refresh()
+    mock.write(destinationId, [b, c])
+    expect(await refresh()).toMatchObject({
+      status: 'no-change',
+      counts: { inferred: 1 },
+    })
+    expect(await storage.listExclusions(destinationId)).toMatchObject([
+      { trackId: a.id, provenance: 'inferred' },
+    ])
+    mock.write(sourceId, [b, c])
+    expect((await refresh()).status).toBe('no-change')
+    mock.write(sourceId, [a, b, c])
+    expect((await refresh()).status).toBe('no-change')
+    await service.restore(destinationId, a.id)
+    expect((await refresh()).status).toBe('success')
+    expect(mock.destination()).toEqual([a.uri, b.uri, c.uri])
+  })
 
-  it("retains explicit in-app exclusions and avoids inferring tracks removed on both sides", async () => {
-    await create([a, b, c]);
-    await refresh();
-    await service.exclude(destinationId, b.id);
-    await refresh();
-    mock.write(sourceId, [b, c]);
-    mock.write(destinationId, [c]);
-    expect((await refresh()).status).toBe("no-change");
-    expect(await storage.listExclusions(destinationId)).toMatchObject([{ trackId: b.id, provenance: "manual" }]);
-    mock.write(sourceId, [a, b, c]);
-    await refresh();
-    expect(mock.destination()).toEqual([a.uri, c.uri]);
-  });
+  it('retains explicit in-app exclusions and avoids inferring tracks removed on both sides', async () => {
+    await create([a, b, c])
+    await refresh()
+    await service.exclude(destinationId, b.id)
+    await refresh()
+    mock.write(sourceId, [b, c])
+    mock.write(destinationId, [c])
+    expect((await refresh()).status).toBe('no-change')
+    expect(await storage.listExclusions(destinationId)).toMatchObject([
+      { trackId: b.id, provenance: 'manual' },
+    ])
+    mock.write(sourceId, [a, b, c])
+    await refresh()
+    expect(mock.destination()).toEqual([a.uri, c.uri])
+  })
 
-  it("reviews partial duplicates and binds repair to the reviewed Spotify state", async () => {
-    await create([a, a, b]);
-    await refresh();
-    mock.write(destinationId, [a, b]);
-    const first = await refresh();
-    expect(first).toMatchObject({ status: "review", review: { reason: "ambiguous-removal", canAcceptRemovals: false } });
-    mock.write(destinationId, [b]);
-    const changed = await service.refresh(destinationId, { recovery: "repair", reviewToken: first.review?.token });
-    expect(changed).toMatchObject({ status: "review", review: { reason: "state-changed" } });
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-    expect(mock.api.replace).not.toHaveBeenCalled();
-    expect((await service.refresh(destinationId, { recovery: "repair", reviewToken: changed.review?.token })).status).toBe("success");
-    expect(mock.destination()).toEqual([a.uri, a.uri, b.uri]);
-  });
+  it('reviews partial duplicates and binds repair to the reviewed Spotify state', async () => {
+    await create([a, a, b])
+    await refresh()
+    mock.write(destinationId, [a, b])
+    const first = await refresh()
+    expect(first).toMatchObject({
+      status: 'review',
+      review: { reason: 'ambiguous-removal', canAcceptRemovals: false },
+    })
+    mock.write(destinationId, [b])
+    const changed = await service.refresh(destinationId, {
+      recovery: 'repair',
+      reviewToken: first.review?.token,
+    })
+    expect(changed).toMatchObject({
+      status: 'review',
+      review: { reason: 'state-changed' },
+    })
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+    expect(mock.api.replace).not.toHaveBeenCalled()
+    expect(
+      (
+        await service.refresh(destinationId, {
+          recovery: 'repair',
+          reviewToken: changed.review?.token,
+        })
+      ).status,
+    ).toBe('success')
+    expect(mock.destination()).toEqual([a.uri, a.uri, b.uri])
+  })
 
-  it("requires review for mixed removals with additions or reorders", async () => {
-    await create([a, b, c]);
-    await refresh();
-    mock.write(destinationId, [b, c, track(12)]);
-    const first = await refresh();
-    expect(first).toMatchObject({ status: "review", review: { reason: "mixed-edits" } });
-    mock.write(destinationId, [c, b]);
-    const second = await service.refresh(destinationId, { recovery: "repair", reviewToken: first.review?.token });
-    expect(second).toMatchObject({ status: "review", review: { reason: "mixed-edits" } });
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-    expect((await service.refresh(destinationId, { recovery: "repair", reviewToken: second.review?.token })).status).toBe("success");
-    expect(mock.destination()).toEqual([a.uri, b.uri, c.uri]);
-  });
+  it('requires review for mixed removals with additions or reorders', async () => {
+    await create([a, b, c])
+    await refresh()
+    mock.write(destinationId, [b, c, track(12)])
+    const first = await refresh()
+    expect(first).toMatchObject({
+      status: 'review',
+      review: { reason: 'mixed-edits' },
+    })
+    mock.write(destinationId, [c, b])
+    const second = await service.refresh(destinationId, {
+      recovery: 'repair',
+      reviewToken: first.review?.token,
+    })
+    expect(second).toMatchObject({
+      status: 'review',
+      review: { reason: 'mixed-edits' },
+    })
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+    expect(
+      (
+        await service.refresh(destinationId, {
+          recovery: 'repair',
+          reviewToken: second.review?.token,
+        })
+      ).status,
+    ).toBe('success')
+    expect(mock.destination()).toEqual([a.uri, b.uri, c.uri])
+  })
 
-  it("requires confirmation before accepting mass removals", async () => {
-    const songs = Array.from({ length: 20 }, (_, index) => track(index + 1));
-    await create(songs);
-    await refresh();
-    mock.write(destinationId, songs.slice(10));
-    const result = await refresh();
-    expect(result).toMatchObject({ status: "review", review: { reason: "mass-removal", canAcceptRemovals: true } });
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-    expect(await service.refresh(destinationId, { recovery: "accept-removals", reviewToken: result.review?.token }))
-      .toMatchObject({ status: "no-change", counts: { inferred: 10 } });
-    expect(await storage.listExclusions(destinationId)).toHaveLength(10);
-    expect(mock.api.replace).not.toHaveBeenCalled();
-  });
+  it('requires confirmation before accepting mass removals', async () => {
+    const songs = Array.from({ length: 20 }, (_, index) => track(index + 1))
+    await create(songs)
+    await refresh()
+    mock.write(destinationId, songs.slice(10))
+    const result = await refresh()
+    expect(result).toMatchObject({
+      status: 'review',
+      review: { reason: 'mass-removal', canAcceptRemovals: true },
+    })
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+    expect(
+      await service.refresh(destinationId, {
+        recovery: 'accept-removals',
+        reviewToken: result.review?.token,
+      }),
+    ).toMatchObject({ status: 'no-change', counts: { inferred: 10 } })
+    expect(await storage.listExclusions(destinationId)).toHaveLength(10)
+    expect(mock.api.replace).not.toHaveBeenCalled()
+  })
 
-  it("reviews unexpected empty destinations and empty desired sequences", async () => {
-    await create([a, b]);
-    await refresh();
-    mock.write(destinationId, []);
-    const emptyDestination = await refresh();
-    expect(emptyDestination).toMatchObject({ status: "review", review: { reason: "mass-removal" } });
-    expect((await service.refresh(destinationId, { recovery: "repair", reviewToken: emptyDestination.review?.token })).status).toBe("success");
-    mock.write(sourceId, []);
-    const emptySource = await refresh();
-    expect(emptySource).toMatchObject({ status: "review", review: { reason: "empty-desired" } });
-    expect((await service.refresh(destinationId, { recovery: "repair", reviewToken: emptySource.review?.token })).status).toBe("success");
-    expect(mock.destination()).toEqual([]);
-  });
+  it('reviews unexpected empty destinations and empty desired sequences', async () => {
+    await create([a, b])
+    await refresh()
+    mock.write(destinationId, [])
+    const emptyDestination = await refresh()
+    expect(emptyDestination).toMatchObject({
+      status: 'review',
+      review: { reason: 'mass-removal' },
+    })
+    expect(
+      (
+        await service.refresh(destinationId, {
+          recovery: 'repair',
+          reviewToken: emptyDestination.review?.token,
+        })
+      ).status,
+    ).toBe('success')
+    mock.write(sourceId, [])
+    const emptySource = await refresh()
+    expect(emptySource).toMatchObject({
+      status: 'review',
+      review: { reason: 'empty-desired' },
+    })
+    expect(
+      (
+        await service.refresh(destinationId, {
+          recovery: 'repair',
+          reviewToken: emptySource.review?.token,
+        })
+      ).status,
+    ).toBe('success')
+    expect(mock.destination()).toEqual([])
+  })
 
-  it("reviews a changed non-empty destination when no baseline exists", async () => {
-    await create([a, b]);
-    mock.write(destinationId, [b]);
-    expect(await refresh()).toMatchObject({ status: "review", review: { reason: "stale-baseline" } });
-    expect(mock.api.append).not.toHaveBeenCalled();
-    expect(mock.api.replace).not.toHaveBeenCalled();
-  });
+  it('reviews a changed non-empty destination when no baseline exists', async () => {
+    await create([a, b])
+    mock.write(destinationId, [b])
+    expect(await refresh()).toMatchObject({
+      status: 'review',
+      review: { reason: 'stale-baseline' },
+    })
+    expect(mock.api.append).not.toHaveBeenCalled()
+    expect(mock.api.replace).not.toHaveBeenCalled()
+  })
 
-  it("prevents inference from stale backup or changed rules", async () => {
-    await create([a, b]);
-    await refresh();
-    const backup = (await storage.getSyncState(destinationId))!;
-    await storage.commitSyncState({ ...backup, stale: true }, destinationId);
-    mock.write(destinationId, [b]);
-    const stale = await refresh();
-    expect(stale).toMatchObject({ status: "review", review: { reason: "stale-baseline", canAcceptRemovals: false } });
-    await service.refresh(destinationId, { recovery: "repair", reviewToken: stale.review?.token });
-    await service.setAlternatives(destinationId, true);
-    mock.write(destinationId, [b]);
-    expect(await refresh()).toMatchObject({ status: "review", review: { reason: "rules-changed", canAcceptRemovals: false } });
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-  });
+  it('prevents inference from stale backup or changed rules', async () => {
+    await create([a, b])
+    await refresh()
+    const backup = (await storage.getSyncState(destinationId))!
+    await storage.commitSyncState({ ...backup, stale: true }, destinationId)
+    mock.write(destinationId, [b])
+    const stale = await refresh()
+    expect(stale).toMatchObject({
+      status: 'review',
+      review: { reason: 'stale-baseline', canAcceptRemovals: false },
+    })
+    await service.refresh(destinationId, {
+      recovery: 'repair',
+      reviewToken: stale.review?.token,
+    })
+    await service.setAlternatives(destinationId, true)
+    mock.write(destinationId, [b])
+    expect(await refresh()).toMatchObject({
+      status: 'review',
+      review: { reason: 'rules-changed', canAcceptRemovals: false },
+    })
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+  })
 
-  it("does not blindly retry an unapplied batch and resumes without duplicating verified tracks", async () => {
-    const songs = Array.from({ length: 135 }, (_, index) => track(index + 1));
-    await create(songs);
-    const append = mock.api.append.getMockImplementation()!;
-    mock.api.append.mockImplementationOnce(append).mockRejectedValueOnce(new Error("Connection lost"));
-    expect((await refresh()).status).toBe("partial");
-    expect(mock.api.append.mock.calls.map(([, batch]) => batch.length)).toEqual([100, 35]);
-    expect(mock.destination()).toEqual(songs.slice(0, 100).map(({ uri }) => uri));
-    expect(await storage.getSyncState(destinationId)).toBeUndefined();
-    expect(await storage.getOperation(destinationId)).toMatchObject({ kind: "sync", relationshipId: destinationId });
-    expect((await refresh()).status).toBe("success");
-    expect(mock.api.append.mock.calls.map(([, batch]) => batch.length)).toEqual([100, 35, 35]);
-    expect(mock.destination()).toEqual(songs.map(({ uri }) => uri));
-    expect(await storage.getOperation(destinationId)).toBeUndefined();
-  });
+  it('does not blindly retry an unapplied batch and resumes without duplicating verified tracks', async () => {
+    const songs = Array.from({ length: 135 }, (_, index) => track(index + 1))
+    await create(songs)
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append
+      .mockImplementationOnce(append)
+      .mockRejectedValueOnce(new Error('Connection lost'))
+    expect((await refresh()).status).toBe('partial')
+    expect(mock.api.append.mock.calls.map(([, batch]) => batch.length)).toEqual(
+      [100, 35],
+    )
+    expect(mock.destination()).toEqual(
+      songs.slice(0, 100).map(({ uri }) => uri),
+    )
+    expect(await storage.getSyncState(destinationId)).toBeUndefined()
+    expect(await storage.getOperation(destinationId)).toMatchObject({
+      kind: 'sync',
+      relationshipId: destinationId,
+    })
+    expect((await refresh()).status).toBe('success')
+    expect(mock.api.append.mock.calls.map(([, batch]) => batch.length)).toEqual(
+      [100, 35, 35],
+    )
+    expect(mock.destination()).toEqual(songs.map(({ uri }) => uri))
+    expect(await storage.getOperation(destinationId)).toBeUndefined()
+  })
 
-  it("reconciles an applied write with a lost response without replaying it", async () => {
-    await create([a]);
-    const append = mock.api.append.getMockImplementation()!;
+  it('reconciles an applied write with a lost response without replaying it', async () => {
+    await create([a])
+    const append = mock.api.append.getMockImplementation()!
     mock.api.append.mockImplementationOnce(async (id, uris) => {
-      await append(id, uris);
-      throw new Error("Response lost");
-    });
-    expect((await refresh()).status).toBe("success");
-    expect(mock.api.append).toHaveBeenCalledTimes(1);
-    expect(mock.destination()).toEqual([a.uri]);
-  });
+      await append(id, uris)
+      throw new Error('Response lost')
+    })
+    expect((await refresh()).status).toBe('success')
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(mock.destination()).toEqual([a.uri])
+  })
 
-  it("keeps the last verified baseline if the destination changes before final verification", async () => {
-    await create([a]);
-    await refresh();
-    const previous = await storage.getSyncState(destinationId);
-    mock.write(sourceId, [a, b]);
-    const append = mock.api.append.getMockImplementation()!;
+  it('keeps the last verified baseline if the destination changes before final verification', async () => {
+    await create([a])
+    await refresh()
+    const previous = await storage.getSyncState(destinationId)
+    mock.write(sourceId, [a, b])
+    const append = mock.api.append.getMockImplementation()!
     mock.api.append.mockImplementationOnce(async (id, uris) => {
-      const snapshot = await append(id, uris);
-      mock.write(id, [a, c]);
-      return snapshot;
-    });
-    expect((await refresh()).status).toBe("partial");
-    expect(await storage.getSyncState(destinationId)).toEqual(previous);
-    expect(await storage.getOperation(destinationId)).toBeDefined();
-    expect(await refresh()).toMatchObject({ review: { reason: "interrupted-write" } });
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-  });
+      const snapshot = await append(id, uris)
+      mock.write(id, [a, c])
+      return snapshot
+    })
+    expect((await refresh()).status).toBe('partial')
+    expect(await storage.getSyncState(destinationId)).toEqual(previous)
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+    expect(await refresh()).toMatchObject({
+      review: { reason: 'interrupted-write' },
+    })
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+  })
 
-  it("checks a cancelled write on the next refresh before considering exclusions", async () => {
-    await create([a, b]);
-    const controller = new AbortController();
-    const append = mock.api.append.getMockImplementation()!;
+  it('checks a cancelled write on the next refresh before considering exclusions', async () => {
+    await create([a, b])
+    const controller = new AbortController()
+    const append = mock.api.append.getMockImplementation()!
     mock.api.append.mockImplementationOnce(async (id, uris) => {
-      await append(id, uris);
-      controller.abort();
-      throw controller.signal.reason;
-    });
-    expect(await service.refresh(destinationId, { signal: controller.signal })).toMatchObject({ status: "cancelled" });
-    expect(await storage.getOperation(destinationId)).toBeDefined();
-    expect(await storage.getSyncState(destinationId)).toBeUndefined();
-    expect((await refresh()).status).toBe("no-change");
-    expect(mock.api.append).toHaveBeenCalledTimes(1);
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-  });
+      await append(id, uris)
+      controller.abort()
+      throw controller.signal.reason
+    })
+    expect(
+      await service.refresh(destinationId, { signal: controller.signal }),
+    ).toMatchObject({ status: 'cancelled' })
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+    expect(await storage.getSyncState(destinationId)).toBeUndefined()
+    expect((await refresh()).status).toBe('no-change')
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+  })
 
-  it("requires review for external edits during a pending operation", async () => {
-    await create([a, b]);
-    await refresh();
-    await storage.putOperation({ kind: "sync", relationshipId: destinationId, destinationId, before: [a.uri, b.uri], after: [a.uri, b.uri, c.uri] });
-    mock.write(destinationId, [a]);
-    const result = await refresh();
-    expect(result).toMatchObject({ status: "review", review: { reason: "interrupted-write" } });
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-    expect((await service.refresh(destinationId, { recovery: "repair", reviewToken: result.review?.token })).status).toBe("success");
-    expect(mock.destination()).toEqual([a.uri, b.uri]);
-  });
+  it('requires review for external edits during a pending operation', async () => {
+    await create([a, b])
+    await refresh()
+    await storage.putOperation({
+      kind: 'sync',
+      relationshipId: destinationId,
+      destinationId,
+      before: [a.uri, b.uri],
+      after: [a.uri, b.uri, c.uri],
+    })
+    mock.write(destinationId, [a])
+    const result = await refresh()
+    expect(result).toMatchObject({
+      status: 'review',
+      review: { reason: 'interrupted-write' },
+    })
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+    expect(
+      (
+        await service.refresh(destinationId, {
+          recovery: 'repair',
+          reviewToken: result.review?.token,
+        })
+      ).status,
+    ).toBe('success')
+    expect(mock.destination()).toEqual([a.uri, b.uri])
+  })
 
-  it("halts before writes if snapshots changed and guards source/destination overlap", async () => {
-    await create([a, b]);
+  it('halts before writes if snapshots changed and guards source/destination overlap', async () => {
+    await create([a, b])
     mock.api.playlist.mockImplementationOnce(async (id) => {
-      mock.write(sourceId, [b]);
-      return mock.read(id).playlist;
-    });
-    expect((await refresh()).status).toBe("failed");
-    expect(mock.api.append).not.toHaveBeenCalled();
-    await expect(service.create(destinationId)).rejects.toThrow(/outside the managed destinations/);
-    expect(mock.api.createPlaylist).toHaveBeenCalledTimes(1);
-  });
+      mock.write(sourceId, [b])
+      return mock.read(id).playlist
+    })
+    expect((await refresh()).status).toBe('failed')
+    expect(mock.api.append).not.toHaveBeenCalled()
+    await expect(service.create(destinationId)).rejects.toThrow(
+      /outside the managed destinations/,
+    )
+    expect(mock.api.createPlaylist).toHaveBeenCalledTimes(1)
+  })
 
-  it("serializes parallel syncs for the same account", async () => {
-    await create([a, b]);
-    const second = new SyncService(mock.api, new AccountStorage(account.id, database));
-    const results = await Promise.all([refresh(), second.refresh(destinationId)]);
-    expect(results.map(({ status }) => status).sort()).toEqual(["no-change", "success"]);
-    expect(mock.api.append).toHaveBeenCalledTimes(1);
-  });
+  it('serializes parallel syncs for the same account', async () => {
+    await create([a, b])
+    const second = new SyncService(
+      mock.api,
+      new AccountStorage(account.id, database),
+    )
+    const results = await Promise.all([
+      refresh(),
+      second.refresh(destinationId),
+    ])
+    expect(results.map(({ status }) => status).sort()).toEqual([
+      'no-change',
+      'success',
+    ])
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+  })
 
-  it("selects only a unique validated clean alternative and maps its removal to the original", async () => {
-    const clean = track(7, { name: explicit.name });
-    const unrelated = track(8, { name: explicit.name, artists: ["Other Artist"] });
-    const remix = track(9, { name: explicit.name + " (Remix)" });
-    const stillExplicit = track(10, { name: explicit.name, explicit: true });
-    const differentDuration = track(11, { name: explicit.name, durationMs: 260_000 });
-    mock.register(clean, unrelated, remix, stillExplicit, differentDuration);
-    mock.api.search.mockResolvedValue([unrelated, remix, stillExplicit, differentDuration, clean]);
-    await create([a, explicit, b]);
-    await service.setAlternatives(destinationId, true);
-    expect(await refresh()).toMatchObject({ status: "success", counts: { replaced: 1 } });
-    expect(mock.destination()).toEqual([a.uri, clean.uri, b.uri]);
-    mock.write(destinationId, [a, b]);
-    expect(await refresh()).toMatchObject({ status: "no-change", counts: { inferred: 1 } });
-    expect(await storage.listExclusions(destinationId)).toMatchObject([{ trackId: explicit.id, kind: "original" }]);
-  });
+  it('selects only a unique validated clean alternative and maps its removal to the original', async () => {
+    const clean = track(7, { name: explicit.name })
+    const unrelated = track(8, {
+      name: explicit.name,
+      artists: ['Other Artist'],
+    })
+    const remix = track(9, { name: explicit.name + ' (Remix)' })
+    const stillExplicit = track(10, { name: explicit.name, explicit: true })
+    const differentDuration = track(11, {
+      name: explicit.name,
+      durationMs: 260_000,
+    })
+    mock.register(clean, unrelated, remix, stillExplicit, differentDuration)
+    mock.api.search.mockResolvedValue([
+      unrelated,
+      remix,
+      stillExplicit,
+      differentDuration,
+      clean,
+    ])
+    await create([a, explicit, b])
+    await service.setAlternatives(destinationId, true)
+    expect(await refresh()).toMatchObject({
+      status: 'success',
+      counts: { replaced: 1 },
+    })
+    expect(mock.destination()).toEqual([a.uri, clean.uri, b.uri])
+    mock.write(destinationId, [a, b])
+    expect(await refresh()).toMatchObject({
+      status: 'no-change',
+      counts: { inferred: 1 },
+    })
+    expect(await storage.listExclusions(destinationId)).toMatchObject([
+      { trackId: explicit.id, kind: 'original' },
+    ])
+  })
 
-  it("reviews ambiguous matches, honors approval/rejection, and revalidates approved candidates", async () => {
-    const clean = track(7, { name: explicit.name });
-    const otherClean = track(8, { name: explicit.name });
-    mock.register(clean, otherClean);
-    mock.api.search.mockResolvedValue([clean, otherClean]);
-    await create([a, explicit, b]);
-    await service.setAlternatives(destinationId, true);
-    expect(await refresh()).toMatchObject({ alternatives: [{ original: { id: explicit.id }, candidates: [clean, otherClean] }] });
-    expect(mock.destination()).toEqual([a.uri, b.uri]);
-    await service.setSubstitution(destinationId, explicit.id, otherClean.id, "rejected");
-    await service.setSubstitution(destinationId, explicit.id, clean.id, "approved");
-    await refresh();
-    expect(mock.destination()).toEqual([a.uri, clean.uri, b.uri]);
-    const invalid = { ...clean, explicit: true };
-    mock.register(invalid);
-    mock.api.search.mockResolvedValue([invalid, otherClean]);
-    expect(await refresh()).toMatchObject({ status: "success", alternatives: [{ candidates: [] }] });
-    expect(mock.destination()).toEqual([a.uri, b.uri]);
-  });
+  it('reviews ambiguous matches, honors approval/rejection, and revalidates approved candidates', async () => {
+    const clean = track(7, { name: explicit.name })
+    const otherClean = track(8, { name: explicit.name })
+    mock.register(clean, otherClean)
+    mock.api.search.mockResolvedValue([clean, otherClean])
+    await create([a, explicit, b])
+    await service.setAlternatives(destinationId, true)
+    expect(await refresh()).toMatchObject({
+      alternatives: [
+        { original: { id: explicit.id }, candidates: [clean, otherClean] },
+      ],
+    })
+    expect(mock.destination()).toEqual([a.uri, b.uri])
+    await service.setSubstitution(
+      destinationId,
+      explicit.id,
+      otherClean.id,
+      'rejected',
+    )
+    await service.setSubstitution(
+      destinationId,
+      explicit.id,
+      clean.id,
+      'approved',
+    )
+    await refresh()
+    expect(mock.destination()).toEqual([a.uri, clean.uri, b.uri])
+    const invalid = { ...clean, explicit: true }
+    mock.register(invalid)
+    mock.api.search.mockResolvedValue([invalid, otherClean])
+    expect(await refresh()).toMatchObject({
+      status: 'success',
+      alternatives: [{ candidates: [] }],
+    })
+    expect(mock.destination()).toEqual([a.uri, b.uri])
+  })
 
-  it("gives candidate exclusions precedence and never infers a shared substitution mapping", async () => {
-    const explicit2 = track(12, { ...explicit, id: track(12).id, uri: track(12).uri });
-    const clean = track(7, { name: explicit.name });
-    mock.register(clean);
-    mock.api.search.mockResolvedValue([clean]);
-    await create([a, explicit, explicit2, b]);
-    await service.setAlternatives(destinationId, true);
-    await refresh();
-    expect(mock.destination()).toEqual([a.uri, clean.uri, clean.uri, b.uri]);
-    mock.write(destinationId, [a, b]);
-    expect(await refresh()).toMatchObject({ status: "review", review: { reason: "ambiguous-removal" } });
-    expect(await storage.listExclusions(destinationId)).toEqual([]);
-    await service.exclude(destinationId, clean.id, "candidate");
-    const rules = await refresh();
-    expect(rules).toMatchObject({ status: "review", review: { reason: "rules-changed" } });
-    expect((await service.refresh(destinationId, { recovery: "repair", reviewToken: rules.review?.token })).status).toBe("no-change");
-  });
-});
+  it('gives candidate exclusions precedence and never infers a shared substitution mapping', async () => {
+    const explicit2 = track(12, {
+      ...explicit,
+      id: track(12).id,
+      uri: track(12).uri,
+    })
+    const clean = track(7, { name: explicit.name })
+    mock.register(clean)
+    mock.api.search.mockResolvedValue([clean])
+    await create([a, explicit, explicit2, b])
+    await service.setAlternatives(destinationId, true)
+    await refresh()
+    expect(mock.destination()).toEqual([a.uri, clean.uri, clean.uri, b.uri])
+    mock.write(destinationId, [a, b])
+    expect(await refresh()).toMatchObject({
+      status: 'review',
+      review: { reason: 'ambiguous-removal' },
+    })
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+    await service.exclude(destinationId, clean.id, 'candidate')
+    const rules = await refresh()
+    expect(rules).toMatchObject({
+      status: 'review',
+      review: { reason: 'rules-changed' },
+    })
+    expect(
+      (
+        await service.refresh(destinationId, {
+          recovery: 'repair',
+          reviewToken: rules.review?.token,
+        })
+      ).status,
+    ).toBe('no-change')
+  })
+})

@@ -1,1 +1,49 @@
-# spotify-toolbox
+# Spotify Toolbox
+
+A personal playlist workspace built with React, TypeScript and Vite for [GitHub Pages](https://rossv.github.io/spotify-toolbox/). Everything runs in your browser.
+
+## Connect Spotify
+
+1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard) and select or create a Web API app. Development Mode requires a Premium app owner. Add any other authorized test user in the app’s user management.
+2. Add these exact redirect URIs and save the app settings.
+   - Production — `https://rossv.github.io/spotify-toolbox/`
+   - Local development — `http://127.0.0.1:5173/`
+3. Copy the app’s **public Client ID** into Toolbox → Settings → Public Client ID, then select **Save Client ID** and **Connect Spotify**. Authorize access to read and modify playlists. A client secret is never needed.
+4. To preconfigure the public ID for all visitors, set the repository Actions **variable** `VITE_SPOTIFY_CLIENT_ID` and rerun the deployment workflow. Browser Settings can override it.
+
+## Use the tools
+
+- **Playlist importer** accepts CSV, a pasted list, Spotify track links, URIs and IDs. Map columns if needed, analyze the list, review ambiguous matches and choose an owned destination. New playlists are private. Duplicate skipping is enabled by default. Download the CSV report after an import.
+- **Clean playlist sync** creates a private destination from an owned source. Refresh one or all managed relationships manually. The app preserves source order and duplicate occurrences, excludes tracks marked explicit or unsupported, and writes only to the destination. Per-relationship exclusions apply to every occurrence of the original ID. Optional alternatives rely on metadata, which cannot establish that audio is profanity-free.
+- **Managing changes** lets you exclude or restore tracks and review substitutions. A complete removal from a verified destination can become an exclusion. Ambiguous differences, large removals, missing baselines and uncertain writes may require review. An accepted repair can remove manual additions from the destination. Avoid editing the same playlist elsewhere during a refresh.
+- **Activity and backup** are local to the Spotify account and browser origin. Export configuration in Settings before switching browsers or clearing data. Restore validates ownership and makes imported baselines stale until verified. Clear local data in Settings to remove that account’s configuration and history.
+
+## Run locally
+
+Requires Node.js 24 and npm. From a clean checkout run:
+
+```sh
+npm ci
+npm run dev
+```
+
+Open `http://127.0.0.1:5173/`. For a local build-time default, copy `.env.example` to `.env.local` and set the public ID. The production build uses the Pages subpath and hash routes.
+
+## Test and deploy
+
+```sh
+npm run lint
+npm run typecheck
+npm test
+npm run build
+npx playwright install chromium
+npm run test:e2e
+```
+
+The browser suite serves the production build under `/spotify-toolbox/` and tests desktop and mobile layouts. Authenticated test scenarios intercept Spotify traffic with synthetic fixtures. For an existing Chromium installation, set `CHROMIUM_PATH` to its executable.
+
+In repository **Settings → Pages → Build and deployment**, select **GitHub Actions**. Push to `main` or run **Verify and deploy Spotify Toolbox** from the Actions tab. The workflow checks types, lint, Vitest, production build and Playwright before deploying the same artifact. Pull requests run checks only.
+
+For a live read-only smoke test, connect your own Spotify app, open Clean playlist sync, and confirm your owned playlists appear in the source selector. Repeat on localhost and Pages with their respective redirect URIs registered. A live write test requires separate approval and disposable playlists.
+
+[API verification and quotas](docs/API.md) · [Architecture and recovery](docs/ARCHITECTURE.md) · [Product specification](docs/SPECIFICATION.md) · [Implementation plan](docs/IMPLEMENTATION_PLAN.md)

@@ -11,8 +11,15 @@ export function trackId(value: string): string | undefined {
   }
   try {
     const url = new URL(input)
-    if (url.origin !== 'https://open.spotify.com' || url.username || url.password) return
-    const match = /^\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})\/?$/i.exec(url.pathname)
+    if (
+      url.origin !== 'https://open.spotify.com' ||
+      url.username ||
+      url.password
+    )
+      return
+    const match = /^\/(?:intl-[a-z]+\/)?track\/([A-Za-z0-9]{22})\/?$/i.exec(
+      url.pathname,
+    )
     return match?.[1]
   } catch {
     return undefined
@@ -40,17 +47,34 @@ const fieldAliases: Record<keyof Columns, string[]> = {
   title: ['track', 'title', 'song', 'trackname', 'songtitle'],
   artist: ['artist', 'artists', 'artistname', 'artistnames'],
   album: ['album', 'albumname'],
-  id: ['id', 'trackid', 'trackurl', 'trackuri', 'spotifyid', 'spotifyurl', 'spotifyuri', 'url', 'uri'],
+  id: [
+    'id',
+    'trackid',
+    'trackurl',
+    'trackuri',
+    'spotifyid',
+    'spotifyurl',
+    'spotifyuri',
+    'url',
+    'uri',
+  ],
 }
 
 export function readInput(value: string) {
-  const result = Papa.parse<string[]>(value.replace(/^\uFEFF/, ''), { skipEmptyLines: false })
-  const first = result.data.findIndex(row => row.some(cell => cell.trim()))
+  const result = Papa.parse<string[]>(value.replace(/^\uFEFF/, ''), {
+    skipEmptyLines: false,
+  })
+  const first = result.data.findIndex((row) => row.some((cell) => cell.trim()))
   const header = result.data[first] ?? []
   const defaultColumns: Columns = { title: -1, artist: -1, album: -1, id: -1 }
   for (const field of Object.keys(defaultColumns) as (keyof Columns)[]) {
-    defaultColumns[field] = header.findIndex(cell =>
-      fieldAliases[field].includes(cell.trim().toLowerCase().replace(/[^a-z0-9]/g, '')),
+    defaultColumns[field] = header.findIndex((cell) =>
+      fieldAliases[field].includes(
+        cell
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, ''),
+      ),
     )
   }
   return {
@@ -58,7 +82,9 @@ export function readInput(value: string) {
     defaultColumns,
     header,
     first,
-    structured: defaultColumns.id >= 0 || (defaultColumns.title >= 0 && defaultColumns.artist >= 0),
+    structured:
+      defaultColumns.id >= 0 ||
+      (defaultColumns.title >= 0 && defaultColumns.artist >= 0),
     width: result.data.reduce((width, row) => Math.max(width, row.length), 0),
   }
 }
@@ -69,17 +95,28 @@ export function parseInput(
   hasHeader = true,
 ): InputRow[] {
   return parsed.data.flatMap<InputRow>((cells, index) => {
-    if ((columns && hasHeader && index === parsed.first) || !cells.some(cell => cell.trim())) return []
+    if (
+      (columns && hasHeader && index === parsed.first) ||
+      !cells.some((cell) => cell.trim())
+    )
+      return []
     const number = index + 1
-    const input = (columns ? cells.join(' / ') : cells.join(parsed.meta.delimiter)).trim()
-    const error = parsed.errors.find(issue => issue.row === index && issue.type !== 'Delimiter')
+    const input = (
+      columns ? cells.join(' / ') : cells.join(parsed.meta.delimiter)
+    ).trim()
+    const error = parsed.errors.find(
+      (issue) => issue.row === index && issue.type !== 'Delimiter',
+    )
     if (error) return [{ number, input, error: 'Malformed CSV record.' }]
 
     if (columns) {
       const idValue = cells[columns.id]?.trim()
-      const id = idValue ? trackId(idValue) : trackId(cells[columns.title]?.trim() ?? '')
+      const id = idValue
+        ? trackId(idValue)
+        : trackId(cells[columns.title]?.trim() ?? '')
       if (id) return [{ number, input, id }]
-      if (idValue) return [{ number, input, error: 'Invalid Spotify track ID or link.' }]
+      if (idValue)
+        return [{ number, input, error: 'Invalid Spotify track ID or link.' }]
       const title = cells[columns.title]?.trim()
       const artist = cells[columns.artist]?.trim()
       const album = cells[columns.album]?.trim()
@@ -95,6 +132,12 @@ export function parseInput(
         if (title && artist) return [{ number, input, title, artist }]
       }
     }
-    return [{ number, input, error: 'Enter a title and artist, or a Spotify track ID or link.' }]
+    return [
+      {
+        number,
+        input,
+        error: 'Enter a title and artist, or a Spotify track ID or link.',
+      },
+    ]
   })
 }

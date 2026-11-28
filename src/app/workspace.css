@@ -1,0 +1,151 @@
+@import 'tailwindcss/theme.css' layer(theme);
+@import 'tailwindcss/utilities.css' layer(utilities);
+.settings-section {
+  display: grid;
+  align-items: start;
+  justify-items: start;
+  gap: 1rem;
+}
+.settings-section h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.settings-section h2,
+.settings-section h3 {
+  margin: 0;
+}
+.settings-section form {
+  width: 100%;
+  display: grid;
+  gap: 1rem;
+}
+.settings-section p,
+.history-entry p {
+  max-width: 67ch;
+  color: #bcc4b7;
+}
+.settings-section a {
+  color: var(--lime);
+  text-decoration: underline;
+}
+.settings-section label {
+  width: min(100%, 35rem);
+}
+.redirect-uri {
+  background: #181e18;
+  border: 1px solid var(--line);
+  padding: 0.75rem;
+  width: fit-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.actions,
+.app-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+.notice,
+.app-notice {
+  padding: 1rem;
+  background: var(--surface);
+  border-left: 2px solid var(--lime);
+}
+.notice .actions {
+  margin-top: 0.75rem;
+}
+.app-notice {
+  justify-content: space-between;
+  margin-bottom: 1.5rem;
+}
+.app-notice button {
+  color: inherit;
+  border: 0;
+  text-decoration: underline;
+  background: transparent;
+}
+.button--danger {
+  background: #f6bcb2;
+  color: #2f1514;
+}
+.empty-state {
+  display: grid;
+  gap: 0.75rem;
+  justify-items: start;
+}
+.empty-state > svg {
+  color: var(--lime);
+}
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.history-entry > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.history-entry time,
+.status-label {
+  font-size: 0.875rem;
+  color: #becdaf;
+}
+.history-entry p {
+  margin-top: 0.5rem;
+}
+.settings-section hr {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.intro-copy,
+.tool-card p,
+.page-heading p:not(.eyebrow),
+.empty-managed p,
+.panel p {
+  font-size: 1rem;
+}
+.button,
+.nav-link,
+.text-button,
+.section-link,
+.empty-managed > a,
+.empty-managed strong,
+.managed-row a,
+.top-connect,
+.form-field,
+table,
+.status {
+  font-size: 0.9rem;
+}
+.button {
+  min-height: 42px;
+  gap: 0.5rem;
+}
+.status {
+  overflow-wrap: anywhere;
+}
+.stack,
+.panel {
+  min-width: 0;
+}
+.topbar-breadcrumb,
+.topbar-breadcrumb strong,
+.account-area,
+.mobile-nav a {
+  font-size: 0.8rem;
+}
+@media (max-width: 700px) {
+  .table-wrap {
+    width: 100%;
+  }
+  .main-shell {
+    max-width: 100%;
+  }
+  .empty-managed > a {
+    margin-left: 0;
+  }
+}

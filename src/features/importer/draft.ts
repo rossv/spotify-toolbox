@@ -13,7 +13,11 @@ export interface ImporterDraft {
 
 export function saveImporterDraft(draft: ImporterDraft) {
   try {
-    if (draft.input.trim()) sessionStorage.setItem(key, JSON.stringify({ draft, expires: Date.now() + lifetimeMs }))
+    if (draft.input.trim())
+      sessionStorage.setItem(
+        key,
+        JSON.stringify({ draft, expires: Date.now() + lifetimeMs }),
+      )
   } catch {
     // Staging remains available in the current page when storage is blocked or full.
   }
@@ -24,7 +28,11 @@ export function readImporterDraft(): ImporterDraft | null {
     const saved = sessionStorage.getItem(key)
     if (!saved) return null
     const value = JSON.parse(saved)
-    if (typeof value.expires === 'number' && value.expires > Date.now() && typeof value.draft?.input === 'string') {
+    if (
+      typeof value.expires === 'number' &&
+      value.expires > Date.now() &&
+      typeof value.draft?.input === 'string'
+    ) {
       return value.draft as ImporterDraft
     }
   } catch {

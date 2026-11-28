@@ -1,4 +1,9 @@
-import type { Exclusion, ManagedPlaylist, Substitution, SyncState } from './types'
+import type {
+  Exclusion,
+  ManagedPlaylist,
+  Substitution,
+  SyncState,
+} from './types'
 
 export interface Backup {
   version: 1
@@ -20,7 +25,11 @@ function record(value: unknown): DataObject {
 }
 
 function string(value: unknown, allowEmpty = false): string {
-  if (typeof value !== 'string' || (!allowEmpty && value.length === 0) || value.length > 2048) {
+  if (
+    typeof value !== 'string' ||
+    (!allowEmpty && value.length === 0) ||
+    value.length > 2048
+  ) {
     throw new Error('Backup contains invalid text.')
   }
   return value
@@ -28,7 +37,8 @@ function string(value: unknown, allowEmpty = false): string {
 
 function identifier(value: unknown): string {
   const id = string(value)
-  if (!/^[a-zA-Z0-9]+$/.test(id)) throw new Error('Backup contains an invalid Spotify ID.')
+  if (!/^[a-zA-Z0-9]+$/.test(id))
+    throw new Error('Backup contains an invalid Spotify ID.')
   return id
 }
 
@@ -40,19 +50,22 @@ function integer(value: unknown): number {
 }
 
 function boolean(value: unknown): boolean {
-  if (typeof value !== 'boolean') throw new Error('Backup contains an invalid flag.')
+  if (typeof value !== 'boolean')
+    throw new Error('Backup contains an invalid flag.')
   return value
 }
 
 function list<T>(value: unknown, parse: (value: unknown) => T): T[] {
-  if (!Array.isArray(value)) throw new Error('Backup is missing a required list.')
+  if (!Array.isArray(value))
+    throw new Error('Backup is missing a required list.')
   return value.map(parse)
 }
 
 function relationship(value: unknown): ManagedPlaylist {
   const entry = record(value)
   const destinationId = identifier(entry.destinationId)
-  if (identifier(entry.id) !== destinationId) throw new Error('Backup contains an invalid relationship ID.')
+  if (identifier(entry.id) !== destinationId)
+    throw new Error('Backup contains an invalid relationship ID.')
   return {
     id: destinationId,
     sourceId: identifier(entry.sourceId),
@@ -68,8 +81,10 @@ function relationship(value: unknown): ManagedPlaylist {
 function exclusion(value: unknown): Exclusion {
   const entry = record(value)
   const { kind, provenance } = entry
-  if ((kind !== 'original' && kind !== 'candidate') ||
-      (provenance !== 'manual' && provenance !== 'inferred')) {
+  if (
+    (kind !== 'original' && kind !== 'candidate') ||
+    (provenance !== 'manual' && provenance !== 'inferred')
+  ) {
     throw new Error('Backup contains an invalid exclusion.')
   }
   return {
@@ -107,18 +122,26 @@ function syncState(value: unknown): SyncState {
     mappings: list(entry.mappings, (value) => {
       const mapping = record(value)
       const uri = string(mapping.uri)
-      if (!/^spotify:track:[a-zA-Z0-9]+$/.test(uri)) throw new Error('Backup contains an invalid track URI.')
+      if (!/^spotify:track:[a-zA-Z0-9]+$/.test(uri))
+        throw new Error('Backup contains an invalid track URI.')
       return { originalId: identifier(mapping.originalId), uri }
     }),
   }
 }
 
 export function validateRelationships(relationships: ManagedPlaylist[]): void {
-  const destinations = new Set(relationships.map((entry) => entry.destinationId))
+  const destinations = new Set(
+    relationships.map((entry) => entry.destinationId),
+  )
   if (destinations.size !== relationships.length) {
     throw new Error('More than one relationship uses the same destination.')
   }
-  if (relationships.some((entry) => entry.id !== entry.destinationId || destinations.has(entry.sourceId))) {
+  if (
+    relationships.some(
+      (entry) =>
+        entry.id !== entry.destinationId || destinations.has(entry.sourceId),
+    )
+  ) {
     throw new Error('A managed destination cannot also be a source.')
   }
 }
@@ -132,7 +155,9 @@ function validateChildren<T extends { relationshipId: string }>(
   for (const entry of entries) {
     const composite = JSON.stringify([entry.relationshipId, ...key(entry)])
     if (!relationships.has(entry.relationshipId) || seen.has(composite)) {
-      throw new Error('Backup contains a duplicate or unlinked configuration record.')
+      throw new Error(
+        'Backup contains a duplicate or unlinked configuration record.',
+      )
     }
     seen.add(composite)
   }
@@ -141,7 +166,8 @@ function validateChildren<T extends { relationshipId: string }>(
 export function validateBackup(value: unknown, accountId: string): Backup {
   const data = record(value)
   if (data.version !== 1) throw new Error('This backup version is unsupported.')
-  if (data.accountId !== accountId) throw new Error('This backup belongs to a different Spotify account.')
+  if (data.accountId !== accountId)
+    throw new Error('This backup belongs to a different Spotify account.')
   const backup: Backup = {
     version: 1,
     accountId,
@@ -153,8 +179,14 @@ export function validateBackup(value: unknown, accountId: string): Backup {
   }
   validateRelationships(backup.relationships)
   const ids = new Set(backup.relationships.map((entry) => entry.id))
-  validateChildren(ids, backup.exclusions, (entry) => [entry.kind, entry.trackId])
-  validateChildren(ids, backup.substitutions, (entry) => [entry.originalId, entry.candidateId])
+  validateChildren(ids, backup.exclusions, (entry) => [
+    entry.kind,
+    entry.trackId,
+  ])
+  validateChildren(ids, backup.substitutions, (entry) => [
+    entry.originalId,
+    entry.candidateId,
+  ])
   validateChildren(ids, backup.syncStates, () => [])
   return backup
 }

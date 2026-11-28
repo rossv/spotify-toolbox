@@ -3,7 +3,7 @@ export class SpotifyError extends Error {
     message: string,
     readonly status?: number,
   ) {
-    super(message);
-    this.name = 'SpotifyError';
+    super(message)
+    this.name = 'SpotifyError'
   }
 }
