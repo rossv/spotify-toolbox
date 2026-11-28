@@ -1,0 +1,136 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { Spotify, Playlist, Track } from '../../services/spotify'
+import { accountStorage } from '../../services/storage'
+import type { ManagedPlaylist, Exclusion, Substitution } from '../../services/storage'
+import { SyncService } from './index'
+import type { SyncResult } from './index'
+
+type Props = { spotify: Spotify | null; accountId: string | null; onConnect: () => void; initialResult?: SyncResult }
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : 'Something went wrong. Please try again.'
+}
+
+function relationshipFromHash(): string {
+  try { return decodeURIComponent(location.hash.split('?')[0].replace(/^#\/sync\/?/, '')) } catch { return '' }
+}
+
+function trackId(value: string): string {
+  const trimmed = value.trim()
+  const match = trimmed.match(/^(?:spotify:track:|https?:\/\/open\.spotify\.com\/track\/)?([A-Za-z0-9]{22})(?:[?].*)?$/)
+  return match?.[1] ?? ''
+}
+
+function trackLabel(track: Track) {
+  return `${track.name} — ${track.artists.join(', ')}${track.album ? ` · ${track.album}` : ''}`
+}
+
+export function Sync({ spotify, accountId, onConnect, initialResult }: Props) {
+  const storage = useMemo(() => accountId ? accountStorage(accountId) : null, [accountId])
+  const service = useMemo(() => spotify && storage ? new SyncService(spotify, storage) : null, [spotify, storage])
+  const [relationships, setRelationships] = useState<ManagedPlaylist[]>([])
+  const [sources, setSources] = useState<Playlist[]>([])
+  const [sourceId, setSourceId] = useState('')
+  const [name, setName] = useState('')
+  const [selectedId, setSelectedId] = useState('')
+  const [exclusions, setExclusions] = useState<Exclusion[]>([])
+  const [substitutions, setSubstitutions] = useState<Substitution[]>([])
+  const [excludeValue, setExcludeValue] = useState('')
+  const [excludeKind, setExcludeKind] = useState<'original' | 'candidate'>('original')
+  const [busy, setBusy] = useState(false)
+  const [progress, setProgress] = useState('')
+  const [error, setError] = useState('')
+  const [results, setResults] = useState<Record<string, SyncResult>>(() => initialResult ? { [initialResult.relationshipId]: initialResult } : {})
+  const controller = useRef<AbortController | null>(null)
+  const [canCancel, setCanCancel] = useState(false)
+
+  const load = useCallback(async () => {
+    if (!storage || !spotify) return
+    const [managed, playlists] = await Promise.all([storage.listManagedPlaylists(), spotify.ownedPlaylists()])
+    setRelationships(managed)
+    setSources(playlists.filter(item => !managed.some(relationship => relationship.destinationId === item.id)))
+    const hashId = relationshipFromHash()
+    setSelectedId(current => managed.some(item => item.id === hashId) ? hashId : managed.some(item => item.id === current) ? current : managed[0]?.id ?? '')
+  }, [storage, spotify])
+
+  useEffect(() => {
+    setRelationships([]); setSources([]); setSelectedId(''); setError('')
+    if (storage && spotify) void load().catch(err => setError(message(err)))
+  }, [load, storage, spotify])
+
+  const loadDetails = useCallback(async () => {
+    if (!storage || !selectedId) { setExclusions([]); setSubstitutions([]); return }
+    const [excluded, mappings] = await Promise.all([storage.listExclusions(selectedId), storage.listSubstitutions(selectedId)])
+    setExclusions(excluded); setSubstitutions(mappings)
+  }, [storage, selectedId])
+  useEffect(() => { void loadDetails().catch(err => setError(message(err))) }, [loadDetails])
+
+  useEffect(() => {
+    const selectFromHash = () => {
+      const id = relationshipFromHash()
+      if (relationships.some(item => item.id === id)) setSelectedId(id)
+    }
+    window.addEventListener('hashchange', selectFromHash)
+    return () => window.removeEventListener('hashchange', selectFromHash)
+  }, [relationships])
+
+  const selected = relationships.find(item => item.id === selectedId)
+  const result = selectedId ? results[selectedId] : undefined
+
+  async function action(fn: (signal: AbortSignal) => Promise<void>, cancelable = false) {
+    const current = new AbortController()
+    controller.current = current
+    setCanCancel(cancelable); setBusy(true); setError(''); setProgress('')
+    try { await fn(current.signal) } catch (err) { setError(message(err)) } finally { controller.current = null; setCanCancel(false); setBusy(false); setProgress('') }
+  }
+  async function refresh(id: string, recovery?: 'repair' | 'accept-removals', reviewToken?: string, signal?: AbortSignal) {
+    if (!service) return
+    const next = await service.refresh(id, { recovery, reviewToken, signal, onProgress: setProgress })
+    setResults(previous => ({ ...previous, [id]: next }))
+    await loadDetails()
+  }
+  async function create() {
+    if (!service || !sourceId) return
+    await action(async () => {
+      setProgress('Creating private destination…')
+      const relationship = await service.create(sourceId, name.trim() || undefined)
+      await load()
+      setSelectedId(relationship.id)
+      setSourceId(''); setName('')
+      await refresh(relationship.id)
+    })
+  }
+
+  if (!spotify || !accountId) return <section className="stack"><div className="page-heading"><p className="eyebrow">Clean Playlist Sync</p><h1>Keep a cleaner copy</h1><p>Connect Spotify to manage clean playlist copies.</p></div><button className="button button--primary" onClick={onConnect}>Connect Spotify</button></section>
+
+  return <section className="stack">
+    <div className="page-heading"><p className="eyebrow">Your tools / Clean Playlist Sync</p><h1>Clean Playlist Sync</h1><p>Create a private copy and refresh it whenever you choose. Your source playlist is never changed.</p></div>
+    {error && <p className="status" role="alert">{error}</p>}
+    {busy && <div className="status"><p role="status" aria-live="polite">{progress || 'Working…'}</p>{canCancel && <button className="button button--secondary" onClick={() => { controller.current?.abort(); setCanCancel(false); setProgress('Stopping safely…') }}>Cancel refresh</button>}</div>}
+    <div className="panel stack">
+      <div><h2>Create a clean copy</h2><p className="muted">Explicit tracks are excluded by default. Spotify’s metadata cannot guarantee that audio is profanity-free.</p></div>
+      <label className="form-field">Source playlist<select value={sourceId} onChange={event => setSourceId(event.target.value)} disabled={busy}><option value="">Choose an owned playlist</option>{sources.map(source => <option key={source.id} value={source.id}>{source.name}</option>)}</select></label>
+      <label className="form-field">Destination name <span className="muted">(optional)</span><input value={name} onChange={event => setName(event.target.value)} placeholder={sources.find(source => source.id === sourceId) ? `${sources.find(source => source.id === sourceId)?.name} (Clean)` : 'Source name (Clean)'} disabled={busy} /></label>
+      <div><button className="button button--primary" disabled={busy || !sourceId} onClick={() => void create()}>Create and refresh</button></div>
+    </div>
+    <div className="panel stack">
+      <div className="page-heading"><h2>Managed playlists</h2><p>Refresh one copy or update all copies in sequence.</p></div>
+      {relationships.length === 0 ? <p className="muted">No managed playlists yet. Create a copy above to get started.</p> : <>
+        <div><button className="button button--secondary" disabled={busy} onClick={() => void action(async signal => { for (const item of relationships) { if (signal.aborted) break; setProgress(`Refreshing ${item.destinationName}…`); try { await refresh(item.id, undefined, undefined, signal) } catch (err) { setResults(previous => ({ ...previous, [item.id]: { relationshipId: item.id, status: 'failed', message: message(err) } })) } } }, true)}>Refresh all</button></div>
+        <div className="table-wrap"><table><thead><tr><th>Destination</th><th>Source</th><th>Status</th><th>Actions</th></tr></thead><tbody>{relationships.map(item => <tr key={item.id}><td><a href={`https://open.spotify.com/playlist/${encodeURIComponent(item.destinationId)}`} target="_blank" rel="noreferrer">{item.destinationName}</a></td><td><a href={`https://open.spotify.com/playlist/${encodeURIComponent(item.sourceId)}`} target="_blank" rel="noreferrer">{item.sourceName}</a></td><td>{results[item.id]?.status ?? 'Ready'}</td><td><button className="button button--secondary" disabled={busy} onClick={() => setSelectedId(item.id)}>Manage</button>{' '}<button className="button button--secondary" disabled={busy} onClick={() => void action(signal => refresh(item.id, undefined, undefined, signal), true)}>Refresh</button></td></tr>)}</tbody></table></div>
+      </>}
+    </div>
+    {selected && <div className="panel stack">
+      <div><p className="eyebrow">Managing playlist</p><h2>{selected.destinationName}</h2><p className="muted">Source: {selected.sourceName}</p></div>
+      <label><input type="checkbox" checked={selected.alternativesEnabled} disabled={busy} onChange={event => { const enabled = event.target.checked; void action(async () => { await service?.setAlternatives(selected.id, enabled); await load() }) }} /> Search for clean alternatives to explicit tracks</label>
+      <p className="muted">Alternatives are optional and checked conservatively. Review uncertain matches below. Changes apply on the next refresh.</p>
+      {result && <div className="status" role="status"><strong>{result.status}</strong>: {result.message}{result.counts && <p>{Object.entries(result.counts).map(([key, value]) => `${key}: ${value}`).join(' · ')}</p>}</div>}
+      {result?.review && <div className="panel stack" role="alert"><h3>Review required</h3><p>{result.review.reason.replaceAll('-', ' ')}. The destination was not automatically repaired. Review the playlist before choosing how to proceed. Repair may replace destination content to match the current source and rules. Accepting removals saves eligible tracks as exclusions.</p>{result.review.missing.length > 0 && <div><p>{result.review.missing.length} expected track occurrence(s) are missing:</p><ul>{result.review.missing.map((uri, index) => <li key={`${uri}:${index}`}><code>{uri}</code></li>)}</ul></div>}<div>{result.review.canRepair && <button className="button button--secondary" disabled={busy} onClick={() => void action(signal => refresh(selected.id, 'repair', result.review?.token, signal), true)}>Continue with repair</button>}{' '}{result.review.canAcceptRemovals && <button className="button button--secondary" disabled={busy} onClick={() => void action(signal => refresh(selected.id, 'accept-removals', result.review?.token, signal), true)}>Accept eligible removals as exclusions</button>}</div></div>}
+      {!!result?.alternatives?.length && <div className="stack"><h3>Alternative matches to review</h3>{result.alternatives.map(review => <div className="panel stack" key={review.original.id}><strong><a href={`https://open.spotify.com/track/${encodeURIComponent(review.original.id)}`} target="_blank" rel="noreferrer">{trackLabel(review.original)}</a></strong>{review.candidates.length ? review.candidates.map(candidate => <div key={candidate.id}><a href={`https://open.spotify.com/track/${encodeURIComponent(candidate.id)}`} target="_blank" rel="noreferrer">{trackLabel(candidate)}</a>{' '}<button className="button button--secondary" disabled={busy} onClick={() => void action(async () => { await service?.setSubstitution(selected.id, review.original.id, candidate.id, 'approved'); setResults(previous => ({ ...previous, [selected.id]: { ...previous[selected.id], alternatives: previous[selected.id]?.alternatives?.filter(item => item.original.id !== review.original.id) } })); await loadDetails() })}>Approve</button>{' '}<button className="button button--secondary" disabled={busy} onClick={() => void action(async () => { await service?.setSubstitution(selected.id, review.original.id, candidate.id, 'rejected'); setResults(previous => ({ ...previous, [selected.id]: { ...previous[selected.id], alternatives: previous[selected.id]?.alternatives?.map(item => item.original.id === review.original.id ? { ...item, candidates: item.candidates.filter(track => track.id !== candidate.id) } : item) } })); await loadDetails() })}>Reject</button></div>) : <p className="muted">No suitable alternative found.</p>}</div>)}</div>}
+      <div className="stack"><h3>Track exclusions</h3><p className="muted">An exclusion applies to every occurrence. Paste a Spotify track link, URI, or ID; restore an exclusion to make it eligible on the next refresh.</p><label className="form-field">Track link or ID<input value={excludeValue} onChange={event => setExcludeValue(event.target.value)} placeholder="Spotify track link or ID" disabled={busy} /></label><label className="form-field">Exclude as<select value={excludeKind} onChange={event => setExcludeKind(event.target.value as 'original' | 'candidate')} disabled={busy}><option value="original">Original source track</option><option value="candidate">Alternative track</option></select></label><div><button className="button button--secondary" disabled={busy || !trackId(excludeValue)} onClick={() => void action(async () => { await service?.exclude(selected.id, trackId(excludeValue), excludeKind); setExcludeValue(''); await loadDetails() })}>Add exclusion</button></div>
+        {exclusions.length ? <ul>{exclusions.map(entry => <li key={`${entry.kind}:${entry.trackId}`}><code>{entry.trackId}</code> · {entry.kind} · {entry.provenance}{' '}<button className="button button--secondary" disabled={busy} onClick={() => void action(async () => { await service?.restore(selected.id, entry.trackId, entry.kind); await loadDetails() })}>Restore</button></li>)}</ul> : <p className="muted">No custom exclusions.</p>}
+      </div>
+      {substitutions.length > 0 && <div><h3>Saved alternative decisions</h3><ul>{substitutions.map(entry => <li key={`${entry.originalId}:${entry.candidateId}`}><code>{entry.originalId}</code> → <code>{entry.candidateId}</code> · {entry.decision}</li>)}</ul></div>}
+    </div>}
+  </section>
+}
