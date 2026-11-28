@@ -1,0 +1,176 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SpotifyAuth, SpotifyService } from '../../src/services/spotify';
+import { SpotifyClient } from '../../src/services/spotify/client';
+
+function harness() {
+  const credentials = {
+    accessToken: vi.fn(async (rejected?: string) => rejected ? 'fresh' : 'initial'),
+    logout: vi.fn(),
+  };
+  const request = vi.fn<typeof fetch>();
+  const wait = vi.fn(async (_ms: number) => { void _ms; });
+  return { credentials, request, wait, api: new SpotifyService(credentials, new SpotifyClient(credentials, request, wait)) };
+}
+
+const playlist = { id: 'list', name: 'Test playlist', owner: { id: 'owner' }, snapshot_id: 'snapshot' };
+const track = {
+  id: 'track', uri: 'spotify:track:track', type: 'track', name: 'Test track', explicit: false,
+  artists: [{ name: 'Test artist' }], album: { name: 'Test album' }, duration_ms: 5000,
+};
+
+describe('Spotify API', () => {
+  it('keeps duplicates, episodes, and missing items across a complete, stable read', async () => {
+    const { request, api } = harness();
+    request
+      .mockResolvedValueOnce(Response.json(playlist))
+      .mockResolvedValueOnce(Response.json({
+        offset: 0, total: 4, items: [{ item: track }, { item: track }],
+        next: 'https://api.spotify.com/v1/playlists/list/items?offset=2&limit=50',
+      }))
+      .mockResolvedValueOnce(Response.json({
+        offset: 2, total: 4, items: [{ item: { type: 'episode', uri: 'spotify:episode:episode' } }, { item: null }],
+        next: null,
+      }))
+      .mockResolvedValueOnce(Response.json(playlist));
+    const result = await api.readPlaylist('list');
+    expect(result.playlist.snapshotId).toBe('snapshot');
+    expect(result.items.map(item => [item.uri, item.track?.id])).toEqual([
+      ['spotify:track:track', 'track'], ['spotify:track:track', 'track'], ['spotify:episode:episode', undefined], [null, undefined],
+    ]);
+  });
+
+
+  it('uses playlist user IDs to distinguish owned playlists from followed ones', async () => {
+    const { request, api } = harness();
+    request
+      .mockResolvedValueOnce(Response.json({ id: 'owner', account_id: 'stable' }))
+      .mockResolvedValueOnce(Response.json({
+        offset: 0, total: 2, items: [playlist, { ...playlist, id: 'followed', owner: { id: 'stable' } }], next: null,
+      }));
+    await expect(api.ownedPlaylists()).resolves.toMatchObject([{ id: 'list', ownerId: 'owner' }]);
+  });
+
+  it('rejects a changed snapshot and incomplete pagination', async () => {
+    const { request, api } = harness();
+    request
+      .mockResolvedValueOnce(Response.json(playlist))
+      .mockResolvedValueOnce(Response.json({ offset: 0, total: 0, items: [], next: null }))
+      .mockResolvedValueOnce(Response.json({ ...playlist, snapshot_id: 'changed' }))
+      .mockResolvedValueOnce(Response.json(playlist))
+      .mockResolvedValueOnce(Response.json({ offset: 0, total: 2, items: [{ item: track }], next: null }));
+    await expect(api.readPlaylist('list')).rejects.toMatchObject({ status: 409 });
+    await expect(api.readPlaylist('list')).rejects.toThrow('incomplete or inconsistent');
+  });
+
+  it('refuses pagination redirects to other origins', async () => {
+    const { request, api } = harness();
+    request
+      .mockResolvedValueOnce(Response.json(playlist))
+      .mockResolvedValueOnce(Response.json({
+        offset: 0, total: 2, items: [{ item: track }], next: 'https://other.invalid/v1/playlists/list/items?offset=1',
+      }));
+    await expect(api.readPlaylist('list')).rejects.toThrow('incomplete or inconsistent');
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes a rejected access token on reads and honors a short Retry-After', async () => {
+    const { request, wait, api, credentials } = harness();
+    request
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '2' } }))
+      .mockResolvedValueOnce(Response.json({ id: 'owner', account_id: 'account', display_name: 'Test profile' }));
+    await expect(api.me()).resolves.toEqual({ id: 'account', userId: 'owner', name: 'Test profile' });
+    expect(credentials.accessToken).toHaveBeenCalledWith('initial');
+    expect(wait).toHaveBeenCalledTimes(1);
+    expect(wait.mock.calls[0]?.[0]).toBeGreaterThan(0);
+  });
+
+  it('surfaces quota exhaustion immediately', async () => {
+    const { request, api } = harness();
+    request.mockResolvedValueOnce(Response.json({ error: { reason: 'QUOTA_EXCEEDED' } }, { status: 429 }));
+    await expect(api.me()).rejects.toThrow('quota is exhausted');
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('submits each write once, surfaces uncertain results, and enforces size limits', async () => {
+    const { request, api } = harness();
+    request
+      .mockRejectedValueOnce(new Error('simulated network failure'))
+      .mockResolvedValueOnce(Response.json(playlist, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ snapshot_id: 'new' }));
+    await expect(api.append('list', ['spotify:track:track'])).rejects.toThrow('did not confirm');
+    expect(request).toHaveBeenCalledTimes(1);
+    await expect(api.replace('list', Array(101).fill('spotify:track:track'))).rejects.toThrow('100');
+    expect(request).toHaveBeenCalledTimes(1);
+    await expect(api.createPlaylist('Private test')).resolves.toMatchObject({ id: 'list' });
+    expect(request.mock.calls[1]?.[1]?.body).toBe('{"name":"Private test","public":false}');
+    await expect(api.replace('list', [])).resolves.toBe('new');
+    expect(request.mock.calls[2]?.[1]).toMatchObject({ method: 'PUT', body: '{"uris":[]}' });
+  });
+});
+
+function authHarness() {
+  const values = new Map<string, string>();
+  const session = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  };
+  const base = 'http://127.0.0.1:5173';
+  const history = { state: null, replaceState: vi.fn() };
+  const location = { href: base + '/', origin: base, pathname: '/', assign: vi.fn() };
+  const request = vi.fn<typeof fetch>();
+  vi.stubGlobal('sessionStorage', session);
+  vi.stubGlobal('window', { history, location });
+  vi.stubGlobal('fetch', request);
+  return { location, history, request, auth: new SpotifyAuth('a'.repeat(32)) };
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('Spotify PKCE', () => {
+  it('cleans callback parameters and rejects an unexpected state before exchanging the code', async () => {
+    const { auth, request, location, history } = authHarness();
+    await auth.beginLogin();
+    location.href += '?code=untrusted&state=wrong&other=keep#/settings';
+    await expect(auth.completeCallback()).rejects.toThrow('could not be verified');
+    expect(history.replaceState).toHaveBeenCalledWith(null, '', '/?other=keep#/settings');
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('exchanges an S256 login once, refreshes the session, and clears an expired refresh token', async () => {
+    const { auth, request, location } = authHarness();
+    await auth.beginLogin();
+    const authorization = new URL(location.assign.mock.calls[0][0]);
+    expect(authorization.searchParams.get('code_challenge_method')).toBe('S256');
+    location.href += '?code=trusted&state=' + authorization.searchParams.get('state');
+    request
+      .mockResolvedValueOnce(Response.json({ access_token: 'access', refresh_token: 'refresh', expires_in: 3600 }))
+      .mockResolvedValueOnce(Response.json({ error: 'invalid_grant' }, { status: 400 }));
+    await expect(Promise.all([auth.completeCallback(), auth.completeCallback()])).resolves.toEqual([true, true]);
+    expect(request).toHaveBeenCalledTimes(1);
+    const form = request.mock.calls[0]?.[1]?.body as URLSearchParams;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(form.get('code_verifier')!));
+    expect(authorization.searchParams.get('code_challenge')).toBe(Buffer.from(digest).toString('base64url'));
+    expect(await auth.accessToken()).toBe('access');
+    expect(auth.hasSession()).toBe(true);
+    await expect(auth.accessToken('access')).rejects.toMatchObject({ status: 401 });
+    expect(auth.hasSession()).toBe(false);
+  });
+
+  it('deduplicates concurrent refreshes and uses the rotated token thereafter', async () => {
+    const { auth, request, location } = authHarness();
+    await auth.beginLogin();
+    const authorization = new URL(location.assign.mock.calls[0][0]);
+    location.href += '?code=trusted&state=' + authorization.searchParams.get('state');
+    request
+      .mockResolvedValueOnce(Response.json({ access_token: 'first', refresh_token: 'original', expires_in: 3600 }))
+      .mockResolvedValueOnce(Response.json({ access_token: 'second', refresh_token: 'rotated', expires_in: 3600 }))
+      .mockResolvedValueOnce(Response.json({ access_token: 'third', expires_in: 3600 }));
+    await auth.completeCallback();
+    await expect(Promise.all([auth.accessToken('first'), auth.accessToken('first')])).resolves.toEqual(['second', 'second']);
+    expect(request).toHaveBeenCalledTimes(2);
+    await expect(auth.accessToken('second')).resolves.toBe('third');
+    expect((request.mock.calls[2]?.[1]?.body as URLSearchParams).get('refresh_token')).toBe('rotated');
+  });
+});
