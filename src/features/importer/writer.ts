@@ -132,6 +132,7 @@ export async function runImport({
         } catch (error) {
           throw new Error(
             `${spotifyMessage(error)} Refresh your playlists to check whether Spotify created the playlist before trying again.`,
+            { cause: error },
           )
         }
         guardOwner(created.ownerId, account)
