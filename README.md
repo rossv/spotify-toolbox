@@ -28,6 +28,8 @@ Select **Refresh** beside the linked playlist when ready. If a populated playlis
 
 ## Investigate a partial clean sync
 
+Spotify accepts up to 100 tracks per playlist write. A clean copy can span many batches. **Run details** shows HTTP 429 when Spotify reports a rate limit. For a temporary limit within the automatic wait window, Clean Sync pauses, reads the destination, and checks which tracks Spotify accepted. If the batch is still missing and the source and destination pass verification, it retries that batch once. A longer wait, exhausted developer quota, or conflicting edit leaves the operation available for inspection. Follow any retry time shown before refreshing the same copy.
+
 During a sync or import, the progress bar names the current step. Counts refer to that step, such as source entries read or destination tracks confirmed. Steps that are waiting for Spotify show an animated bar. You can follow a running clean sync from another Toolbox screen and return to its controls.
 
 Open **Clean playlist sync**, choose **Manage** for the existing clean copy, and select **Inspect destination**. Use the same browser and Spotify account that ran the sync. Inspection reads the current destination and compares it with the ordered target saved before the interrupted write. Missing, extra and out-of-order items can explain a discrepancy even when two counts match. An older run may have no recorded source count or filtering breakdown.

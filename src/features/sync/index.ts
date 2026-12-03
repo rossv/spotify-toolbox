@@ -2,6 +2,7 @@ import {
   LIKED_SONGS_ID,
   PLAYLIST_WRITE_LIMIT,
   SpotifyError,
+  waitForSpotifyRateLimit,
   type Account,
   type Playlist,
   type PlaylistRead,
@@ -170,6 +171,8 @@ function activityCounts(
   }
   if (report.batches.total !== undefined)
     aggregate.batchesPlanned = report.batches.total
+  if (report.batches.rateLimitResponses)
+    aggregate.writeRateLimits = report.batches.rateLimitResponses
   if (report.sourceTotal !== undefined)
     aggregate.sourceTotal = report.sourceTotal
   if (report.expectedCount !== undefined)
@@ -635,7 +638,12 @@ export class SyncService {
         'Resolve the unfinished operation on the source before refreshing.',
       )
     const pending = await this.storage.getOperation(destinationId)
-    if (pending && (pending.kind !== 'sync' || pending.relationshipId !== id)) {
+    if (
+      pending &&
+      (pending.kind !== 'sync' ||
+        pending.destinationId !== destinationId ||
+        (pending.relationshipId !== undefined && pending.relationshipId !== id))
+    ) {
       throw new SyncError(
         'Resolve the other unfinished operation on this destination before refreshing.',
       )
@@ -860,6 +868,7 @@ export class SyncService {
     }
 
     let snapshot = destination.playlist.snapshotId
+    let lastCheckedSnapshot = snapshot
     const check = async (libraryMessage?: string) => {
       signal?.throwIfAborted()
       if (!librarySource || libraryMessage)
@@ -871,17 +880,32 @@ export class SyncService {
             ? pageProgress(onProgress, libraryMessage)
             : undefined,
         )
-      const currentDestination = await this.api.playlist(destinationId, signal)
+      let currentDestination = await this.api.playlist(destinationId, signal)
       requireOwner(currentDestination, destinationId, account)
+      // A metadata read just after a write can still return the pre-write version.
+      // Only continue if Spotify subsequently returns the exact acknowledged version.
+      if (
+        snapshot !== lastCheckedSnapshot &&
+        currentDestination.snapshotId === lastCheckedSnapshot
+      ) {
+        onProgress?.('Waiting for Spotify to confirm the destination version')
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        signal?.throwIfAborted()
+        currentDestination = await this.api.playlist(destinationId, signal)
+        requireOwner(currentDestination, destinationId, account)
+      }
       if (currentDestination.snapshotId !== snapshot) {
         if (report.destination) {
           report.destination.verified = false
           report.destination.mayBeStale = true
         }
         throw new SyncError(
-          'The destination changed during refresh. Refresh again to inspect its latest contents.',
+          currentDestination.snapshotId === lastCheckedSnapshot
+            ? 'Spotify still reports the destination version from before the last batch. Inspect the destination before refreshing again.'
+            : 'The destination changed during refresh. Refresh again to inspect its latest contents.',
         )
       }
+      lastCheckedSnapshot = snapshot
     }
     // The saved-tracks API has no snapshot endpoint. Re-read the library at the
     // write boundary and after verification, and keep destination checks per batch.
@@ -911,7 +935,8 @@ export class SyncService {
     if (!unchanged) {
       const mutate = async (kind: 'replace' | 'append', batch: string[]) => {
         report.stage = 'writing'
-        report.batches.current = report.batches.attempted + 1
+        report.batches.current =
+          report.batches.acknowledged + report.batches.reconciled + 1
         onProgress?.(
           kind === 'append'
             ? `Adding tracks ${actual.length + 1}–${actual.length + batch.length} of ${desired.length} to the clean copy`
@@ -930,53 +955,102 @@ export class SyncService {
           desired,
         })
         record()
-        signal?.throwIfAborted()
-        report.batches.attempted++
-        if (report.destination) report.destination.mayBeStale = true
-        try {
-          snapshot = await this.api[kind](destinationId, batch, signal)
-          report.batches.acknowledged++
-        } catch (error) {
-          if (signal?.aborted) throw error
-          report.stage = 'reconciling'
-          const cause = describeIssue(error, true)
-          let observed: PlaylistRead
+        let replayed = false
+        for (;;) {
+          signal?.throwIfAborted()
+          report.stage = 'writing'
+          report.batches.attempted++
+          const mayBeStaleBeforeAttempt = report.destination?.mayBeStale
+          if (report.destination) report.destination.mayBeStale = true
           try {
-            observed = await this.api.readPlaylist(
-              destinationId,
-              signal,
-              pageProgress(
-                onProgress,
-                'Checking whether Spotify applied the last batch',
-              ),
-            )
-            requireOwner(observed.playlist, destinationId, account)
-            report.destination = {
-              count: observed.items.length,
-              freshness: 'reconciliation',
-              verified: false,
+            snapshot = await this.api[kind](destinationId, batch, signal)
+            report.batches.acknowledged++
+            break
+          } catch (error) {
+            if (signal?.aborted) throw error
+            report.stage = 'reconciling'
+            const cause = describeIssue(error, true)
+            const rateLimited =
+              error instanceof SpotifyError && error.status === 429
+            if (rateLimited) {
+              report.issue = cause
+              if (error.rateLimitSource === 'response') {
+                report.batches.rateLimitResponses =
+                  (report.batches.rateLimitResponses ?? 0) + 1
+              }
+              if (error.rateLimitSource === 'cooldown') {
+                report.batches.attempted--
+                if (report.destination)
+                  report.destination.mayBeStale = mayBeStaleBeforeAttempt
+              }
+              const delay = error.retryAfterSeconds
+              if (
+                replayed ||
+                error.rateLimitSource === undefined ||
+                error.reason !== 'RATE_LIMITED' ||
+                (delay !== undefined &&
+                  (!Number.isFinite(delay) || delay < 0 || delay > 60))
+              ) {
+                throw error
+              }
+              onProgress?.(
+                delay === undefined
+                  ? 'Spotify is rate limiting writes. No retry time was provided. Waiting 30 seconds before checking the destination'
+                  : `Spotify is rate limiting writes. Waiting ${delay} seconds before checking the destination`,
+              )
+              if (!(await waitForSpotifyRateLimit(error, signal))) throw error
             }
-          } catch (readError) {
-            report.issue = {
-              ...cause,
-              reconciliation: signal?.aborted
-                ? { message: 'The follow-up read was cancelled.' }
-                : describeIssue(readError),
-            }
-            throw error
-          }
-          if (!sameSequence(itemUris(observed), expected)) {
-            report.issue = {
-              ...cause,
-              reconciliation: {
-                message:
+            try {
+              const observed = await this.api.readPlaylist(
+                destinationId,
+                signal,
+                pageProgress(
+                  onProgress,
+                  'Checking whether Spotify applied the last batch',
+                ),
+              )
+              requireOwner(observed.playlist, destinationId, account)
+              report.destination = {
+                count: observed.items.length,
+                freshness: 'reconciliation',
+                verified: false,
+              }
+              const observedUris = itemUris(observed)
+              if (sameSequence(observedUris, expected)) {
+                report.batches.reconciled++
+                snapshot = observed.playlist.snapshotId
+                if (rateLimited)
+                  await check('Checking Liked Songs after the rate limit')
+                delete report.issue
+                break
+              }
+              if (
+                !rateLimited ||
+                observed.playlist.snapshotId !== snapshot ||
+                !sameSequence(observedUris, actual)
+              ) {
+                throw new SyncError(
                   'The follow-up read did not match the expected result of this batch.',
-              },
+                )
+              }
+              await check('Checking Liked Songs before trying the batch again')
+            } catch (readError) {
+              report.issue = {
+                ...cause,
+                reconciliation: signal?.aborted
+                  ? { message: 'The follow-up check was cancelled.' }
+                  : describeIssue(readError),
+              }
+              throw error
             }
-            throw error
+            replayed = true
+            delete report.issue
+            onProgress?.(
+              'Trying the same batch again',
+              kind === 'append' ? actual.length : 0,
+              desired.length,
+            )
           }
-          report.batches.reconciled++
-          snapshot = observed.playlist.snapshotId
         }
         actual = expected
         onProgress?.('Updating the clean copy', actual.length, desired.length)

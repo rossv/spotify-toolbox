@@ -11,6 +11,7 @@ const countLabels: Record<string, string> = {
   batchesAttempted: 'Batches attempted',
   batchesAcknowledged: 'Batches acknowledged',
   batchesReconciled: 'Batches confirmed by reading back',
+  writeRateLimits: 'Write requests with HTTP 429',
   tracks: 'Clean tracks',
   added: 'Added',
   removed: 'Removed',

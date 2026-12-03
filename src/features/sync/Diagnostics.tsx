@@ -125,6 +125,14 @@ export function RunDiagnostics({ report }: { report: SyncRunReport }) {
           ` · current ${report.batches.current}`}
       </p>
       <p className="muted">
+        {report.batches.rateLimitResponses ? (
+          <>
+            Spotify returned HTTP 429 on{' '}
+            {report.batches.rateLimitResponses.toLocaleString()} write{' '}
+            {report.batches.rateLimitResponses === 1 ? 'request' : 'requests'}
+            .{' '}
+          </>
+        ) : null}
         Track decisions describe the plan for each source occurrence; they do
         not by themselves confirm a Spotify write.
       </p>
@@ -358,8 +366,11 @@ export function InspectionDetails({
   const { pending, live, readError, activity } = inspection
   const planned = pending?.desired
   const canResume =
-    pending?.relationshipId === inspection.relationship.id &&
-    planned && live &&
+    pending?.destinationId === inspection.relationship.destinationId &&
+    (pending.relationshipId === undefined ||
+      pending.relationshipId === inspection.relationship.id) &&
+    planned &&
+    live &&
     (live.matchesBefore || live.matchesAfter) &&
     live.uris.length < planned.length &&
     live.uris.every((uri, index) => uri === planned[index])
@@ -418,8 +429,8 @@ export function InspectionDetails({
             <p>
               {live.uris.length} of {planned.length} planned tracks were present
               in order at inspection time. Select <strong>Refresh</strong> on
-              this existing copy to recheck the source and destination and resume
-              if they still match.
+              this existing copy to recheck the source and destination and
+              resume if they still match.
             </p>
           )}
         </div>

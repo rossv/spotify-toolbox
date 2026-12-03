@@ -465,7 +465,9 @@ export function Sync({
       setSelectedId(relationship.id)
       setSourceId('')
       setName('')
-      await refresh(relationship.id)
+      cancelableRef.current = true
+      setCanCancel(true)
+      await refresh(relationship.id, undefined, undefined, signal)
     })
   }
 

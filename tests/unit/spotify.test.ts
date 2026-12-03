@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   LIKED_SONGS_ID,
   SpotifyAuth,
+  SpotifyError,
+  waitForSpotifyRateLimit,
   SpotifyService,
 } from '../../src/services/spotify'
 import { SpotifyClient } from '../../src/services/spotify/client'
@@ -228,6 +230,43 @@ describe('Spotify API', () => {
     expect(credentials.accessToken).toHaveBeenCalledWith('initial')
     expect(wait).toHaveBeenCalledTimes(1)
     expect(wait.mock.calls[0]?.[0]).toBeGreaterThan(0)
+  })
+
+  it.each([undefined, '1.5', '-1'])(
+    'uses a fallback for a GET with an unusable retry header (%s)',
+    async (value) => {
+      const { request, wait, api } = harness()
+      request
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 429,
+            headers: value === undefined ? {} : { 'Retry-After': value },
+          }),
+        )
+        .mockResolvedValueOnce(Response.json({ id: 'owner' }))
+      await expect(api.me()).resolves.toMatchObject({ id: 'owner' })
+      expect(wait.mock.calls[0][0]).toBeGreaterThanOrEqual(29_000)
+      expect(wait.mock.calls[0][0]).toBeLessThanOrEqual(30_000)
+    },
+  )
+
+  it('limits each GET to 60 seconds of temporary throttling waits', async () => {
+    const { request, wait, api } = harness()
+    for (let i = 0; i < 2; i++) {
+      request.mockResolvedValueOnce(
+        new Response(null, {
+          status: 429,
+          headers: { 'Retry-After': '40' },
+        }),
+      )
+    }
+    await expect(api.me()).rejects.toMatchObject({
+      reason: 'RATE_LIMITED',
+      rateLimitSource: 'response',
+      retryAfterSeconds: 40,
+    })
+    expect(wait).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledTimes(2)
   })
 
   it('surfaces quota exhaustion immediately', async () => {
@@ -571,5 +610,41 @@ describe('Spotify PKCE', () => {
     ).toBe('rotated')
     auth.logout()
     expect(auth.hasLibraryReadScope()).toBe(false)
+  })
+})
+
+
+describe('Shared Spotify rate-limit wait', () => {
+  it('waits for a missing-header fallback and declines quota or longer delays', async () => {
+    vi.useFakeTimers()
+    try {
+      await expect(waitForSpotifyRateLimit(new SpotifyError('quota', 429, 'QUOTA_EXCEEDED', 1))).resolves.toBe(false)
+      await expect(waitForSpotifyRateLimit(new SpotifyError('long', 429, 'RATE_LIMITED', 61))).resolves.toBe(false)
+      const completed = vi.fn()
+      const pending = waitForSpotifyRateLimit(new SpotifyError('temporary', 429, 'RATE_LIMITED')).then(completed)
+      await vi.advanceTimersByTimeAsync(29_999)
+      expect(completed).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      await pending
+      expect(completed).toHaveBeenCalledWith(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels the wait without leaving an active timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const pending = waitForSpotifyRateLimit(
+        new SpotifyError('temporary', 429, 'RATE_LIMITED', 60), controller.signal,
+      )
+      const check = expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      controller.abort()
+      await check
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -3,6 +3,7 @@ import { SPOTIFY_API_URL, SpotifyClient } from './client'
 import { SpotifyError } from './errors'
 
 export { SpotifyAuth } from './auth'
+export { waitForSpotifyRateLimit } from './client'
 export { SpotifyError, type SpotifyLimitReason } from './errors'
 
 export const PLAYLIST_WRITE_LIMIT = 100

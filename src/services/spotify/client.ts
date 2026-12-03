@@ -10,8 +10,47 @@ const errorMessages: Record<number, string> = {
   404: 'Spotify could not find that playlist or track, or it is unavailable.',
 }
 
-function pause(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+const MAX_RATE_LIMIT_WAIT_MS = 60_000
+const FALLBACK_RATE_LIMIT_WAIT_MS = 30_000
+
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort)
+      resolve()
+    }, ms)
+    function abort() {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+  })
+}
+
+/** Wait for one known temporary throttle. Callers own their retry budget. */
+export async function waitForSpotifyRateLimit(
+  error: unknown,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted()
+  if (
+    !(error instanceof SpotifyError) ||
+    error.status !== 429 ||
+    error.reason !== 'RATE_LIMITED'
+  ) {
+    return false
+  }
+  const ms =
+    error.retryAfterSeconds === undefined
+      ? FALLBACK_RATE_LIMIT_WAIT_MS
+      : error.retryAfterSeconds * 1000
+  if (!Number.isFinite(ms) || ms < 0 || ms > MAX_RATE_LIMIT_WAIT_MS)
+    return false
+  await pause(ms, signal)
+  signal?.throwIfAborted()
+  return true
 }
 
 interface RateLimit {
@@ -20,7 +59,10 @@ interface RateLimit {
   hasRetryAfter: boolean
 }
 
-function rateLimitError(limit: RateLimit): SpotifyError {
+function rateLimitError(
+  limit: RateLimit,
+  source: 'response' | 'cooldown',
+): SpotifyError {
   const retryAfterSeconds = limit.hasRetryAfter
     ? Math.max(0, Math.ceil((limit.until - Date.now()) / 1000))
     : undefined
@@ -36,6 +78,7 @@ function rateLimitError(limit: RateLimit): SpotifyError {
     429,
     limit.reason,
     retryAfterSeconds,
+    source,
   )
 }
 
@@ -46,6 +89,8 @@ function retryDelay(response: Response): number | undefined {
     const seconds = Number(value)
     return Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : undefined
   }
+  // Date.parse also accepts strings like "1.5" as calendar dates.
+  if (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(value)) return undefined
   const timestamp = Date.parse(value)
   return Number.isFinite(timestamp)
     ? Math.max(0, timestamp - Date.now())
@@ -89,6 +134,7 @@ export class SpotifyClient {
     let rejectedToken: string | undefined
     let refreshed = false
     let retries = 0
+    let rateLimitWaited = 0
     for (;;) {
       signal?.throwIfAborted()
       // Keep reads bounded, and avoid new requests before an observed Retry-After time.
@@ -97,16 +143,21 @@ export class SpotifyClient {
       if (
         limit &&
         remaining > 0 &&
-        (remaining > 10_000 ||
+        (rateLimitWaited + remaining > MAX_RATE_LIMIT_WAIT_MS ||
           method !== 'GET' ||
           limit.reason === 'QUOTA_EXCEEDED')
       ) {
-        throw rateLimitError(limit)
+        throw rateLimitError(limit, 'cooldown')
       }
-      if (remaining > 0) await this.wait(remaining)
+      if (remaining > 0) {
+        rateLimitWaited += remaining
+        await this.wait(remaining, signal)
+      }
       signal?.throwIfAborted()
       const token = await this.credentials.accessToken(rejectedToken)
       signal?.throwIfAborted()
+      // A concurrent request may have extended the cooldown while we waited.
+      if (this.rateLimit !== limit) continue
       let response: Response
       try {
         response = await this.request(url, {
@@ -125,7 +176,7 @@ export class SpotifyClient {
       } catch {
         signal?.throwIfAborted()
         if (method === 'GET' && retries < 2) {
-          await this.wait(250 * 2 ** retries++)
+          await this.wait(250 * 2 ** retries++, signal)
           continue
         }
         throw new SpotifyError(
@@ -163,7 +214,8 @@ export class SpotifyClient {
           error?: { reason?: unknown }
         } | null
         const retryAfter = retryDelay(response)
-        const delay = retryAfter ?? 1_000
+        signal?.throwIfAborted()
+        const delay = retryAfter ?? FALLBACK_RATE_LIMIT_WAIT_MS
         const limit: RateLimit = {
           until: Date.now() + delay,
           hasRetryAfter: retryAfter !== undefined,
@@ -180,16 +232,16 @@ export class SpotifyClient {
           limit.reason === 'RATE_LIMITED' &&
           method === 'GET' &&
           retries < 2 &&
-          delay <= 10_000
+          rateLimitWaited + delay <= MAX_RATE_LIMIT_WAIT_MS
         ) {
           retries++
           continue
         }
-        throw rateLimitError(limit)
+        throw rateLimitError(limit, 'response')
       }
 
       if (method === 'GET' && response.status >= 500 && retries < 2) {
-        await this.wait(250 * 2 ** retries++)
+        await this.wait(250 * 2 ** retries++, signal)
         continue
       }
       throw new SpotifyError(

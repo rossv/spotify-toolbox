@@ -60,6 +60,7 @@ export interface SyncRunReport {
     attempted: number
     acknowledged: number
     reconciled: number
+    rateLimitResponses?: number
     current?: number
   }
   rows: SyncReportRow[]

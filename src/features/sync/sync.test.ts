@@ -802,6 +802,137 @@ describe('clean playlist sync', () => {
     expect(await storage.getOperation(destinationId)).toBeUndefined()
   })
 
+  it('reconciles and safely replays a throttled batch without changing its logical position', async () => {
+    const songs = Array.from({ length: 220 }, (_, index) => track(index + 1))
+    await create(songs)
+    const originalAppend = mock.api.append.getMockImplementation()!
+    const throttle = new SpotifyError('Slow down', 429, 'RATE_LIMITED', 0, 'response')
+    mock.api.append
+      .mockImplementationOnce(originalAppend)
+      .mockRejectedValueOnce(throttle)
+      .mockImplementationOnce(originalAppend)
+      .mockRejectedValueOnce(throttle)
+      .mockRejectedValueOnce(throttle)
+
+    expect(await refresh()).toMatchObject({
+      status: 'partial',
+      report: {
+        batches: { total: 3, current: 3, attempted: 5, acknowledged: 2, reconciled: 0 },
+        issue: { status: 429 },
+      },
+    })
+    const payloads = mock.api.append.mock.calls.map(([, uris]) => uris)
+    expect(payloads.map((payload) => payload.length)).toEqual([100, 100, 100, 20, 20])
+    expect(payloads[1]).toEqual(payloads[2])
+    expect(payloads[3]).toEqual(payloads[4])
+    expect(mock.destination()).toEqual(songs.slice(0, 200).map(({ uri }) => uri))
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+    expect((await refresh()).status).toBe('success')
+    expect(mock.destination()).toEqual(songs.map(({ uri }) => uri))
+  })
+
+  it('does not replay a throttled response if the destination already matches the batch result', async () => {
+    await create([a, b])
+    const originalAppend = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementationOnce(async (id, uris) => {
+      await originalAppend(id, uris)
+      throw new SpotifyError('Slow down', 429, 'RATE_LIMITED', 0, 'response')
+    })
+
+    expect(await refresh()).toMatchObject({
+      status: 'success',
+      report: { batches: { total: 1, attempted: 1, acknowledged: 0, reconciled: 1 } },
+    })
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(mock.destination()).toEqual([a.uri, b.uri])
+  })
+
+  it('does not replay a throttled replace if the previous contents match under a changed snapshot', async () => {
+    await create([a, b])
+    await refresh()
+    mock.write(sourceId, [b, a])
+    mock.api.replace.mockImplementationOnce(async () => {
+      mock.write(destinationId, [a, b])
+      throw new SpotifyError('Slow down', 429, 'RATE_LIMITED', 0, 'response')
+    })
+
+    expect(await refresh()).toMatchObject({
+      status: 'partial',
+      report: { batches: { attempted: 1, acknowledged: 0 }, issue: { status: 429 } },
+    })
+    expect(mock.api.replace).toHaveBeenCalledTimes(1)
+    expect(mock.destination()).toEqual([a.uri, b.uri])
+  })
+
+  it('replays a throttled replacement only after verifying its unchanged starting state', async () => {
+    await create([a, b])
+    await refresh()
+    mock.write(sourceId, [b, a])
+    mock.api.replace.mockRejectedValueOnce(
+      new SpotifyError('Slow down', 429, 'RATE_LIMITED', 0, 'response'),
+    )
+
+    expect(await refresh()).toMatchObject({
+      status: 'success',
+      report: { batches: { total: 1, attempted: 2, acknowledged: 1 } },
+    })
+    expect(mock.api.replace.mock.calls.map(([, uris]) => uris)).toEqual([
+      [b.uri, a.uri],
+      [b.uri, a.uri],
+    ])
+    expect(mock.destination()).toEqual([b.uri, a.uri])
+  })
+
+  it('rechecks Liked Songs after a delayed write and stops on source drift', async () => {
+    mock.write(LIKED_SONGS_ID, [a, b])
+    await service.create(LIKED_SONGS_ID)
+    mock.api.append.mockImplementationOnce(async () => {
+      mock.write(LIKED_SONGS_ID, [b, a])
+      throw new SpotifyError('Slow down', 429, 'RATE_LIMITED', 0, 'response')
+    })
+
+    expect(await refresh()).toMatchObject({
+      status: 'partial',
+      report: { issue: { status: 429, reconciliation: { message: expect.stringContaining('source changed') } } },
+    })
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+  })
+
+  it('stops on quota exhaustion or a delay outside the automatic recovery budget', async () => {
+    await create([a])
+    for (const error of [
+      new SpotifyError('Quota exhausted', 429, 'QUOTA_EXCEEDED', 0, 'response'),
+      new SpotifyError('Long delay', 429, 'RATE_LIMITED', 61, 'response'),
+      new SpotifyError('Invalid delay', 429, 'RATE_LIMITED', -1, 'response'),
+    ]) {
+      mock.api.append.mockClear()
+      mock.api.readPlaylist.mockClear()
+      mock.api.append.mockRejectedValueOnce(error)
+      expect(await refresh()).toMatchObject({ status: 'partial', report: { issue: { status: 429 } } })
+      expect(mock.api.append).toHaveBeenCalledTimes(1)
+      expect(mock.api.readPlaylist).toHaveBeenCalledTimes(2)
+    }
+  })
+
+  it('allows cancelling the fallback rate-limit wait without replaying the write', async () => {
+    await create([a])
+    const controller = new AbortController()
+    mock.api.append.mockRejectedValueOnce(new SpotifyError('Slow down', 429, 'RATE_LIMITED', undefined, 'response'))
+
+    const result = await service.refresh(destinationId, {
+      signal: controller.signal,
+      onProgress(message) {
+        if (message === 'Spotify is rate limiting writes. No retry time was provided. Waiting 30 seconds before checking the destination') {
+          setTimeout(() => controller.abort(), 0)
+        }
+      },
+    })
+    expect(result).toMatchObject({ status: 'cancelled', report: { issue: { status: 429 } } })
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+  })
+
   it('keeps the original write error separate from a failed reconciliation and logs aggregates only', async () => {
     const secret = 'Bearer do-not-log-this'
     const songs = Array.from({ length: 101 }, (_, index) => track(index + 1))
@@ -813,7 +944,7 @@ describe('clean playlist sync', () => {
         mock.api.readPlaylist.mockRejectedValueOnce(
           new SpotifyError(secret, 503),
         )
-        throw new SpotifyError(secret, 429, 'RATE_LIMITED', 20)
+        throw new SpotifyError(secret, 429, 'RATE_LIMITED', 0, 'response')
       })
     const result = await refresh()
     expect(result).toMatchObject({
@@ -829,7 +960,7 @@ describe('clean playlist sync', () => {
         issue: {
           status: 429,
           reason: 'RATE_LIMITED',
-          retryAfterSeconds: 20,
+          retryAfterSeconds: 0,
           reconciliation: { status: 503 },
         },
         batches: { total: 2, attempted: 2, acknowledged: 1, reconciled: 0 },

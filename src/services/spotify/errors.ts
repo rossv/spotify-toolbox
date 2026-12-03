@@ -6,6 +6,7 @@ export class SpotifyError extends Error {
     readonly status?: number,
     readonly reason?: SpotifyLimitReason,
     readonly retryAfterSeconds?: number,
+    readonly rateLimitSource?: 'response' | 'cooldown',
   ) {
     super(message)
     this.name = 'SpotifyError'

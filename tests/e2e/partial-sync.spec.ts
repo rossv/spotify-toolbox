@@ -18,7 +18,11 @@ const tracks = Array.from({ length: 103 }, (_, index) => {
   }
 })
 
-async function mockPartialSync(page: Page) {
+async function mockPartialSync(
+  page: Page,
+  interruption:
+    'server-error' | 'rate-limit' | 'previous-snapshot' = 'server-error',
+) {
   const source = {
     id: 'source',
     name: 'Long source',
@@ -35,6 +39,7 @@ async function mockPartialSync(page: Page) {
   const destinationItems: typeof tracks = []
   const writes: { id: string; uris: string[] }[] = []
   let denyPlaylistList = false
+  let returnedPreviousSnapshot = false
   await page.addInitScript(
     ({ id }) => {
       localStorage.setItem('spotify-toolbox:client-id', id)
@@ -89,12 +94,33 @@ async function mockPartialSync(page: Page) {
     const match = path.match(/^\/v1\/playlists\/(source|clean)(\/items)?$/)
     if (match) {
       const id = match[1]
-      if (!match[2]) return json(id === 'source' ? source : destination)
+      if (!match[2]) {
+        if (
+          interruption === 'previous-snapshot' &&
+          id === 'clean' &&
+          writes.length === 1 &&
+          !returnedPreviousSnapshot
+        ) {
+          returnedPreviousSnapshot = true
+          return json({ ...destination, snapshot_id: 'd1' })
+        }
+        return json(id === 'source' ? source : destination)
+      }
       if (method !== 'GET') {
         expect(id).toBe('clean')
         const uris = (request.postDataJSON() as { uris: string[] }).uris
         writes.push({ id, uris })
-        if (writes.length === 2)
+        if (writes.length === 2 && interruption === 'rate-limit')
+          return route.fulfill({
+            status: 429,
+            headers: {
+              ...headers,
+              'retry-after': '1',
+              'access-control-expose-headers': 'retry-after',
+            },
+            json: { error: { status: 429 } },
+          })
+        if (writes.length === 2 && interruption === 'server-error')
           return route.fulfill({
             status: 503,
             headers,
@@ -128,6 +154,34 @@ async function mockPartialSync(page: Page) {
       denyPlaylistList = true
     },
   }
+}
+
+for (const interruption of ['rate-limit', 'previous-snapshot'] as const) {
+  test(`finishes a multi-batch clean copy after ${interruption} at the 100-track boundary`, async ({
+    page,
+  }) => {
+    const { writes, destinationItems } = await mockPartialSync(
+      page,
+      interruption,
+    )
+    await page.goto('#/sync')
+    await page
+      .getByRole('combobox', { name: 'Source', exact: true })
+      .selectOption('source')
+    await page.getByRole('button', { name: 'Create and refresh' }).click()
+    await expect(
+      page.getByText('Destination synced and verified.'),
+    ).toBeVisible()
+    if (interruption === 'rate-limit') {
+      await expect(
+        page.getByText(/Spotify returned HTTP 429 on 1 write request/),
+      ).toBeVisible()
+    }
+    expect(writes.map(({ uris }) => uris.length)).toEqual(
+      interruption === 'rate-limit' ? [100, 2, 2] : [100, 2],
+    )
+    expect(destinationItems).toEqual(tracks.filter((track) => !track.explicit))
+  })
 }
 
 test('inspects a partial sync after reload and resumes the same playlist on Refresh', async ({
