@@ -1,4 +1,8 @@
 import { liveQuery } from 'dexie'
+import {
+  OperationProgress,
+  type ProgressUpdate,
+} from '../../components/OperationProgress'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   LIKED_SONGS_ID,
@@ -20,6 +24,7 @@ import { RunDiagnostics, InspectionDetails } from './Diagnostics'
 type Props = {
   spotify: Spotify | null
   accountId: string | null
+  onProgressChange: (progress: ProgressUpdate | null) => void
   onConnect: () => void
   initialResult?: SyncResult
   onResult?: (result: SyncResult) => void
@@ -58,6 +63,7 @@ export function Sync({
   spotify,
   accountId,
   onConnect,
+  onProgressChange,
   initialResult,
   onResult,
   hasLibraryReadScope,
@@ -91,7 +97,10 @@ export function Sync({
     'original',
   )
   const [busy, setBusy] = useState(false)
-  const [progress, setProgress] = useState('')
+  const [progress, setProgress] = useState<ProgressUpdate | null>(null)
+  useEffect(() => {
+    onProgressChange(progress)
+  }, [progress, onProgressChange])
   const [error, setError] = useState('')
   const [results, setResults] = useState<Record<string, SyncResult>>(() =>
     initialResult ? { [initialResult.relationshipId]: initialResult } : {},
@@ -112,7 +121,14 @@ export function Sync({
     return () => subscription.unsubscribe()
   }, [storage])
   const controller = useRef<AbortController | null>(null)
+  const cancelableRef = useRef(false)
   const [canCancel, setCanCancel] = useState(false)
+  useEffect(
+    () => () => {
+      if (cancelableRef.current) controller.current?.abort()
+    },
+    [],
+  )
 
   useEffect(() => {
     if (!accountId) return
@@ -150,58 +166,67 @@ export function Sync({
     onConnect()
   }
 
-  const load = useCallback(async () => {
-    if (!storage || !spotify) return
-    const request = ++listEpoch.current
-    const startCountEpoch = countEpoch.current
-    setListLoading(true)
-    const managed = await storage.listManagedPlaylists()
-    setRelationships(managed)
-    const hashId = relationshipFromHash()
-    setSelectedId((current) =>
-      managed.some((item) => item.id === hashId)
-        ? hashId
-        : managed.some((item) => item.id === current)
-          ? current
-          : (managed[0]?.id ?? ''),
-    )
-    try {
-      const playlists = await spotify.ownedPlaylists()
-      if (request !== listEpoch.current) return
-      if (startCountEpoch === countEpoch.current)
-        setCounts((previous) => {
-          const next = { ...previous }
-          for (const playlist of playlists) {
-            if (playlist.total !== undefined) next[playlist.id] = playlist.total
-            else delete next[playlist.id]
-          }
-          return next
-        })
-      setSources(
-        playlists.filter(
-          (item) =>
-            !managed.some(
-              (relationship) => relationship.destinationId === item.id,
-            ),
-        ),
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!storage || !spotify) return
+      const request = ++listEpoch.current
+      const startCountEpoch = countEpoch.current
+      setListLoading(true)
+      const managed = await storage.listManagedPlaylists()
+      setRelationships(managed)
+      const hashId = relationshipFromHash()
+      setSelectedId((current) =>
+        managed.some((item) => item.id === hashId)
+          ? hashId
+          : managed.some((item) => item.id === current)
+            ? current
+            : (managed[0]?.id ?? ''),
       )
-    } catch (err) {
-      if (request !== listEpoch.current) return
-      setSources([])
-      setError(
-        `Could not load source playlists: ${message(err)}. Saved relationships are still available for inspection.`,
-      )
-    } finally {
-      if (request === listEpoch.current) setListLoading(false)
-    }
-  }, [storage, spotify])
+      try {
+        const playlists = await spotify.ownedPlaylists(signal)
+        if (request !== listEpoch.current || signal?.aborted) return
+        if (startCountEpoch === countEpoch.current)
+          setCounts((previous) => {
+            const next = { ...previous }
+            for (const playlist of playlists) {
+              if (playlist.total !== undefined)
+                next[playlist.id] = playlist.total
+              else delete next[playlist.id]
+            }
+            return next
+          })
+        setSources(
+          playlists.filter(
+            (item) =>
+              !managed.some(
+                (relationship) => relationship.destinationId === item.id,
+              ),
+          ),
+        )
+      } catch (err) {
+        if (request !== listEpoch.current || signal?.aborted) return
+        setSources([])
+        setError(
+          `Could not load source playlists: ${message(err)}. Saved relationships are still available for inspection.`,
+        )
+      } finally {
+        if (request === listEpoch.current) setListLoading(false)
+      }
+    },
+    [storage, spotify],
+  )
 
   useEffect(() => {
     setRelationships([])
     setSources([])
     setSelectedId('')
     setError('')
-    if (storage && spotify) void load().catch((err) => setError(message(err)))
+    const controller = new AbortController()
+    if (storage && spotify)
+      void load(controller.signal).catch((err) => {
+        if (!controller.signal.aborted) setError(message(err))
+      })
+    return () => controller.abort()
   }, [load, storage, spotify])
 
   const loadDetails = useCallback(async () => {
@@ -317,19 +342,21 @@ export function Sync({
   ) {
     const current = new AbortController()
     controller.current = current
+    cancelableRef.current = cancelable
     setCanCancel(cancelable)
     setBusy(true)
     setError('')
-    setProgress('')
+    setProgress({ message: 'Working…' })
     try {
       await fn(current.signal)
     } catch (err) {
       setError(message(err))
     } finally {
       controller.current = null
+      cancelableRef.current = false
       setCanCancel(false)
       setBusy(false)
-      setProgress('')
+      setProgress(null)
     }
   }
   async function refresh(
@@ -337,6 +364,7 @@ export function Sync({
     recovery?: 'repair' | 'accept-removals',
     reviewToken?: string,
     signal?: AbortSignal,
+    context?: string,
   ) {
     if (!service) return
     countEpoch.current++
@@ -363,7 +391,14 @@ export function Sync({
       recovery,
       reviewToken,
       signal,
-      onProgress: setProgress,
+      onProgress: (message, completed, total) => {
+        if (!signal?.aborted)
+          setProgress({
+            message: context ? `${context}: ${message}` : message,
+            completed,
+            total,
+          })
+      },
     })
     setResults((previous) => ({ ...previous, [id]: next }))
     const relationship =
@@ -387,8 +422,15 @@ export function Sync({
     if (!storage || !spotify) return
     countEpoch.current++
     setSelectedId(id)
-    setProgress('Reading destination and recovery record…')
-    const details = await inspectSync(storage, id, { spotify, signal })
+    setProgress({ message: 'Reading destination and recovery record…' })
+    const details = await inspectSync(storage, id, {
+      spotify,
+      signal,
+      onProgress: (completed, total) => {
+        if (!signal.aborted)
+          setProgress({ message: 'Reading destination', completed, total })
+      },
+    })
     setInspections((previous) => ({ ...previous, [id]: details }))
     const observed = details.live?.uris.length ?? null
     setCounts((previous) => ({
@@ -403,16 +445,22 @@ export function Sync({
       (sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
     )
       return
-    await action(async () => {
-      setProgress(
-        sourceId === LIKED_SONGS_ID
-          ? 'Reading Liked Songs before creating your private copy…'
-          : 'Creating private destination…',
-      )
+    await action(async (signal) => {
+      setProgress({
+        message:
+          sourceId === LIKED_SONGS_ID
+            ? 'Reading Liked Songs before creating your private copy…'
+            : 'Creating private destination…',
+      })
       const relationship = await service.create(
         sourceId,
         name.trim() || undefined,
+        signal,
+        (message, completed, total) => {
+          if (!signal.aborted) setProgress({ message, completed, total })
+        },
       )
+      setProgress({ message: 'Loading playlists…' })
       await load()
       setSelectedId(relationship.id)
       setSourceId('')
@@ -424,7 +472,7 @@ export function Sync({
   async function linkExisting() {
     if (!service || setupDisabled || !selectedDestinationId) return
     await action(async (signal) => {
-      setProgress('Checking source and destination ownership…')
+      setProgress({ message: 'Checking source and destination ownership…' })
       const relationship = await service.linkExisting(
         sourceId,
         destinationId,
@@ -469,24 +517,24 @@ export function Sync({
           {error}
         </p>
       )}
+      {listLoading && !busy && (
+        <OperationProgress progress={{ message: 'Loading playlists…' }} />
+      )}
       {busy && (
-        <div className="status">
-          <p role="status" aria-live="polite">
-            {progress || 'Working…'}
-          </p>
+        <OperationProgress progress={progress ?? { message: 'Working…' }}>
           {canCancel && (
             <button
               className="button button--secondary"
               onClick={() => {
                 controller.current?.abort()
                 setCanCancel(false)
-                setProgress('Stopping safely…')
+                setProgress({ message: 'Stopping safely…' })
               }}
             >
               Cancel operation
             </button>
           )}
-        </div>
+        </OperationProgress>
       )}
       <div className="panel stack">
         <div>
@@ -647,11 +695,18 @@ export function Sync({
                 disabled={busy}
                 onClick={() =>
                   void action(async (signal) => {
-                    for (const item of relationships) {
+                    for (const [index, item] of relationships.entries()) {
                       if (signal.aborted) break
-                      setProgress(`Refreshing ${item.destinationName}…`)
+                      const context = `Playlist ${index + 1} of ${relationships.length} (${item.destinationName})`
+                      setProgress({ message: `${context}: starting refresh` })
                       try {
-                        await refresh(item.id, undefined, undefined, signal)
+                        await refresh(
+                          item.id,
+                          undefined,
+                          undefined,
+                          signal,
+                          context,
+                        )
                       } catch (err) {
                         setResults((previous) => ({
                           ...previous,

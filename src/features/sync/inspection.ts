@@ -38,6 +38,7 @@ export interface SyncInspection {
 interface InspectionOptions {
   spotify?: Pick<Spotify, 'me' | 'readPlaylist'>
   signal?: AbortSignal
+  onProgress?: (completed: number, total: number) => void
 }
 
 function differences(
@@ -76,7 +77,7 @@ function spotifyReadError(error: unknown, signal?: AbortSignal): string {
 export function inspectSync(
   storage: AccountStorage,
   relationshipId: string,
-  { spotify, signal }: InspectionOptions = {},
+  { spotify, signal, onProgress }: InspectionOptions = {},
 ): Promise<SyncInspection> {
   return storage.withDestinationLock(relationshipId, async () => {
     const relationship = await storage.getManagedPlaylist(relationshipId)
@@ -129,7 +130,11 @@ export function inspectSync(
             'The connected Spotify account does not match this relationship.',
         }
       }
-      const destination = await spotify.readPlaylist(destinationId, signal)
+      const destination = await spotify.readPlaylist(
+        destinationId,
+        signal,
+        onProgress,
+      )
       signal?.throwIfAborted()
       const { id, ownerId, snapshotId } = destination.playlist
       if (destinationId !== id || ownerId !== (account.userId ?? account.id)) {

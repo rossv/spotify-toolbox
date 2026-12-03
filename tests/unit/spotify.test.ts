@@ -70,7 +70,9 @@ describe('Spotify API', () => {
         }),
       )
       .mockResolvedValueOnce(Response.json(playlist))
-    const result = await api.readPlaylist('list')
+    const onPage = vi.fn()
+    const result = await api.readPlaylist('list', undefined, onPage)
+    expect(onPage.mock.calls).toEqual([[2, 4], [4, 4]])
     expect(result.playlist.snapshotId).toBe('snapshot')
     expect(result.items.map((item) => [item.uri, item.track?.id])).toEqual([
       ['spotify:track:track', 'track'],
@@ -196,9 +198,11 @@ describe('Spotify API', () => {
           next: 'https://other.invalid/v1/playlists/list/items?offset=1',
         }),
       )
-    await expect(api.readPlaylist('list')).rejects.toThrow(
+    const onPage = vi.fn()
+    await expect(api.readPlaylist('list', undefined, onPage)).rejects.toThrow(
       'incomplete or inconsistent',
     )
+    expect(onPage).not.toHaveBeenCalled()
     expect(request).toHaveBeenCalledTimes(2)
   })
 
@@ -314,7 +318,7 @@ describe('Spotify Liked Songs', () => {
 
   it('verifies ownership, paginates, and fingerprints order and track metadata', async () => {
     const { request, api } = harness()
-    const read = async (tracks: unknown[]) => {
+    const read = async (tracks: unknown[], onPage?: (completed: number, total: number) => void) => {
       request
         .mockResolvedValueOnce(Response.json(profile))
         .mockResolvedValueOnce(
@@ -334,9 +338,11 @@ describe('Spotify Liked Songs', () => {
           }),
         )
         .mockResolvedValueOnce(Response.json(profile))
-      return api.readLikedSongs(account)
+      return api.readLikedSongs(account, undefined, onPage)
     }
-    const original = await read([track, secondTrack])
+    const onPage = vi.fn()
+    const original = await read([track, secondTrack], onPage)
+    expect(onPage.mock.calls).toEqual([[1, 2], [2, 2]])
     expect(original.playlist).toEqual({
       id: LIKED_SONGS_ID,
       name: 'Liked Songs',

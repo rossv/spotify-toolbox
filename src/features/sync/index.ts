@@ -34,11 +34,17 @@ import {
 
 export type { AlternativeReview, ReviewReason, SyncReview }
 
+export type SyncProgress = (
+  message: string,
+  completed?: number,
+  total?: number,
+) => void
+
 export interface SyncRefreshOptions {
   signal?: AbortSignal
   recovery?: 'repair' | 'accept-removals'
   reviewToken?: string
-  onProgress?: (message: string) => void
+  onProgress?: SyncProgress
 }
 
 export interface SyncResult {
@@ -50,6 +56,13 @@ export interface SyncResult {
   review?: SyncReview
   alternatives?: AlternativeReview[]
   report?: SyncRunReport
+}
+
+function pageProgress(onProgress: SyncProgress | undefined, message: string) {
+  if (!onProgress) return undefined
+  onProgress(message)
+  return (completed: number, total: number) =>
+    onProgress(message, completed, total)
 }
 
 const batchLimit = PLAYLIST_WRITE_LIMIT
@@ -214,11 +227,12 @@ export class SyncService {
     id: string,
     account: Account,
     signal?: AbortSignal,
+    onPage?: (completed: number, total: number) => void,
   ): Promise<PlaylistRead> {
     const source =
       id === LIKED_SONGS_ID
-        ? await this.api.readLikedSongs(account, signal)
-        : await this.api.readPlaylist(id, signal)
+        ? await this.api.readLikedSongs(account, signal, onPage)
+        : await this.api.readPlaylist(id, signal, onPage)
     requireOwner(source.playlist, id, account)
     return source
   }
@@ -227,10 +241,11 @@ export class SyncService {
     source: Playlist,
     account: Account,
     signal?: AbortSignal,
+    onPage?: (completed: number, total: number) => void,
   ): Promise<void> {
     const current =
       source.id === LIKED_SONGS_ID
-        ? (await this.readSource(source.id, account, signal)).playlist
+        ? (await this.readSource(source.id, account, signal, onPage)).playlist
         : await this.api.playlist(source.id, signal)
     requireOwner(current, source.id, account)
     if (source.snapshotId !== current.snapshotId) {
@@ -244,7 +259,9 @@ export class SyncService {
     sourceId: string,
     name?: string,
     signal?: AbortSignal,
+    onProgress?: SyncProgress,
   ): Promise<ManagedPlaylist> {
+    onProgress?.('Checking account and source')
     return this.storage.withDestinationLock(sourceId, async () => {
       const account = await this.account(signal)
       const relationships = await this.storage.listManagedPlaylists()
@@ -257,15 +274,31 @@ export class SyncService {
         throw new SyncError(
           'Resolve the unfinished operation on this source before creating a relationship.',
         )
-      const source = await this.readSource(sourceId, account, signal)
+      const source = await this.readSource(
+        sourceId,
+        account,
+        signal,
+        pageProgress(
+          onProgress,
+          sourceId === LIKED_SONGS_ID
+            ? 'Reading Liked Songs'
+            : 'Reading source playlist',
+        ),
+      )
       const destinationName = name?.trim() || `${source.playlist.name} (Clean)`
       if (destinationName.length > 100)
         throw new SyncError(
           'Use 100 characters or fewer for the destination name.',
         )
       if (sourceId === LIKED_SONGS_ID)
-        await this.verifySource(source.playlist, account, signal)
+        await this.verifySource(
+          source.playlist,
+          account,
+          signal,
+          pageProgress(onProgress, 'Checking that Liked Songs is unchanged'),
+        )
       signal?.throwIfAborted()
+      onProgress?.('Creating the clean copy')
       let destination
       try {
         destination = await this.api.createPlaylist(destinationName, signal)
@@ -609,12 +642,15 @@ export class SyncService {
     }
 
     report.stage = 'reading-source'
-    onProgress?.(
-      librarySource
-        ? 'Reading Liked Songs and destination playlist'
-        : 'Reading source and destination playlists',
+    const source = await this.readSource(
+      sourceId,
+      account,
+      signal,
+      pageProgress(
+        onProgress,
+        librarySource ? 'Reading Liked Songs' : 'Reading source playlist',
+      ),
     )
-    const source = await this.readSource(sourceId, account, signal)
     report.sourceTotal = source.items.length
     report.rows = source.items.map(({ track, uri }, index) => ({
       position: index + 1,
@@ -624,7 +660,11 @@ export class SyncService {
       trackId: trackIdFromUri(uri ?? ''),
     }))
     report.stage = 'reading-destination'
-    const destination = await this.api.readPlaylist(destinationId, signal)
+    const destination = await this.api.readPlaylist(
+      destinationId,
+      signal,
+      pageProgress(onProgress, 'Reading destination playlist'),
+    )
     requireOwner(destination.playlist, destinationId, account)
     const before = itemUris(destination)
     report.destination = {
@@ -726,6 +766,11 @@ export class SyncService {
         continue
       }
       if (!selected.has(originalId)) {
+        onProgress?.(
+          'Checking source tracks for clean alternatives',
+          index,
+          source.items.length,
+        )
         const alternative = await findAlternative(
           this.api,
           track,
@@ -815,10 +860,17 @@ export class SyncService {
     }
 
     let snapshot = destination.playlist.snapshotId
-    const check = async ({ verifyLibrary = false } = {}) => {
+    const check = async (libraryMessage?: string) => {
       signal?.throwIfAborted()
-      if (!librarySource || verifyLibrary)
-        await this.verifySource(source.playlist, account, signal)
+      if (!librarySource || libraryMessage)
+        await this.verifySource(
+          source.playlist,
+          account,
+          signal,
+          librarySource && libraryMessage
+            ? pageProgress(onProgress, libraryMessage)
+            : undefined,
+        )
       const currentDestination = await this.api.playlist(destinationId, signal)
       requireOwner(currentDestination, destinationId, account)
       if (currentDestination.snapshotId !== snapshot) {
@@ -834,8 +886,9 @@ export class SyncService {
     // The saved-tracks API has no snapshot endpoint. Re-read the library at the
     // write boundary and after verification, and keep destination checks per batch.
     report.stage = 'preflight'
-    if (librarySource) onProgress?.('Checking that Liked Songs is unchanged')
-    await check({ verifyLibrary: true })
+    if (!librarySource)
+      onProgress?.('Checking that the source and destination are unchanged')
+    await check('Checking that Liked Songs is unchanged')
     if (unchanged) report.destination.verified = true
     let rulesVersion = relationship.rulesVersion
     if (inferred.length) {
@@ -862,7 +915,9 @@ export class SyncService {
         onProgress?.(
           kind === 'append'
             ? `Adding tracks ${actual.length + 1}–${actual.length + batch.length} of ${desired.length} to the clean copy`
-            : `Updating the clean copy with ${batch.length} of ${desired.length} planned tracks`,
+            : 'Replacing the contents of the clean copy',
+          kind === 'append' ? actual.length : 0,
+          desired.length,
         )
         await check()
         const expected = kind === 'append' ? [...actual, ...batch] : batch
@@ -887,7 +942,14 @@ export class SyncService {
           const cause = describeIssue(error, true)
           let observed: PlaylistRead
           try {
-            observed = await this.api.readPlaylist(destinationId, signal)
+            observed = await this.api.readPlaylist(
+              destinationId,
+              signal,
+              pageProgress(
+                onProgress,
+                'Checking whether Spotify applied the last batch',
+              ),
+            )
             requireOwner(observed.playlist, destinationId, account)
             report.destination = {
               count: observed.items.length,
@@ -917,6 +979,7 @@ export class SyncService {
           snapshot = observed.playlist.snapshotId
         }
         actual = expected
+        onProgress?.('Updating the clean copy', actual.length, desired.length)
       }
 
       let offset = before.length
@@ -930,8 +993,11 @@ export class SyncService {
       }
       delete report.batches.current
       report.stage = 'verifying-destination'
-      onProgress?.('Verifying destination track order')
-      const verified = await this.api.readPlaylist(destinationId, signal)
+      const verified = await this.api.readPlaylist(
+        destinationId,
+        signal,
+        pageProgress(onProgress, 'Verifying destination track order'),
+      )
       requireOwner(verified.playlist, destinationId, account)
       report.destination = {
         count: verified.items.length,
@@ -948,12 +1014,14 @@ export class SyncService {
       }
       report.destination.verified = true
       report.stage = 'verifying-source'
-      if (librarySource) onProgress?.('Verifying Liked Songs')
-      await check({ verifyLibrary: true })
+      if (!librarySource)
+        onProgress?.('Checking for source or destination changes')
+      await check('Verifying Liked Songs')
     }
 
     signal?.throwIfAborted()
     report.stage = 'saving'
+    onProgress?.('Saving verified sync results')
     await this.storage.commitSyncState(
       {
         relationshipId: id,

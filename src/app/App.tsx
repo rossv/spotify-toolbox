@@ -1,6 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { liveQuery } from 'dexie'
 import { Shell } from '../components/Shell'
+import {
+  OperationProgress,
+  type ProgressUpdate,
+} from '../components/OperationProgress'
 import { Dashboard } from '../features/dashboard/Dashboard'
 import {
   clearImporterDraft,
@@ -74,6 +78,12 @@ export function App() {
     result: SyncResult
   } | null>(null)
   const [notice, setNotice] = useState('')
+  const [refreshProgress, setRefreshProgress] = useState<ProgressUpdate | null>(
+    null,
+  )
+  const [syncProgress, setSyncProgress] = useState<ProgressUpdate | null>(null)
+  const onSyncPage = /^\/sync(?:\/[^/]+)?$/.test(route)
+  const dashboardRefresh = useRef<AbortController | null>(null)
   const { data, error } = useLibrary(account?.id)
   useEffect(() => {
     const update = () => {
@@ -134,6 +144,10 @@ export function App() {
     void auth.beginLogin().catch((err) => setNotice(readable(err)))
   }
   function disconnect(clearDraft = true) {
+    setSyncProgress(null)
+    dashboardRefresh.current?.abort()
+    dashboardRefresh.current = null
+    setRefreshProgress(null)
     if (clearDraft) clearImporterDraft()
     auth.logout()
     sessionStorage.removeItem(routeKey)
@@ -151,11 +165,15 @@ export function App() {
     }
   }
   async function refresh(id: string) {
-    if (!account) return
-    setNotice('Checking playlist…')
+    if (!account || dashboardRefresh.current) return
+    const controller = new AbortController()
+    dashboardRefresh.current = controller
+    setNotice('')
+    setRefreshProgress({ message: 'Checking playlist…' })
     try {
       const store = accountStorage(account.id)
       const relationship = await store.getManagedPlaylist(id)
+      if (controller.signal.aborted) return
       if (
         relationship?.sourceId === LIKED_SONGS_ID &&
         !auth.hasLibraryReadScope()
@@ -164,12 +182,24 @@ export function App() {
         window.location.hash = '#/sync/' + encodeURIComponent(id)
         return
       }
-      const result = await new SyncService(api, store).refresh(id)
+      const result = await new SyncService(api, store).refresh(id, {
+        signal: controller.signal,
+        onProgress: (message, completed, total) => {
+          if (!controller.signal.aborted)
+            setRefreshProgress({ message, completed, total })
+        },
+      })
+      if (controller.signal.aborted) return
       setLatestSync({ accountId: account.id, result })
       setNotice('')
       window.location.hash = '#/sync/' + encodeURIComponent(id)
     } catch (err) {
-      setNotice(readable(err))
+      if (!controller.signal.aborted) setNotice(readable(err))
+    } finally {
+      if (dashboardRefresh.current === controller) {
+        dashboardRefresh.current = null
+        setRefreshProgress(null)
+      }
     }
   }
   const feature = {
@@ -199,8 +229,14 @@ export function App() {
           {error}
         </p>
       )}
+      {refreshProgress && <OperationProgress progress={refreshProgress} />}
+      {!onSyncPage && syncProgress && (
+        <OperationProgress progress={syncProgress}>
+          <a href="#/sync">Return to Clean Playlist Sync</a>
+        </OperationProgress>
+      )}
       {!ready ? (
-        <p role="status">Opening your workspace…</p>
+        <OperationProgress progress={{ message: 'Opening your workspace…' }} />
       ) : route === '/' ? (
         <Dashboard
           accountName={account?.name ?? null}
@@ -211,6 +247,7 @@ export function App() {
             .slice(0, 5)
             .map((r) => ({ id: r.id, name: r.destinationName }))}
           onRefresh={(id) => void refresh(id)}
+          refreshing={Boolean(refreshProgress || syncProgress)}
         />
       ) : route === '/settings' ? (
         <Settings
@@ -233,27 +270,31 @@ export function App() {
         />
       ) : route === '/importer' ? (
         <Importer key={account?.id ?? 'guest'} {...feature} />
-      ) : /^\/sync(?:\/[^/]+)?$/.test(route) ? (
-        <Sync
-          key={account?.id ?? 'guest'}
-          {...feature}
-          hasLibraryReadScope={!!account && auth.hasLibraryReadScope()}
-          onResult={(result) => {
-            if (account) setLatestSync({ accountId: account.id, result })
-          }}
-          initialResult={
-            latestSync && latestSync.accountId === account?.id
-              ? latestSync.result
-              : undefined
-          }
-        />
-      ) : (
+      ) : onSyncPage ? null : (
         <section className="page-heading">
           <h1>Page unavailable</h1>
           <a className="button button--secondary" href="#/">
             Return to overview
           </a>
         </section>
+      )}
+      {ready && (onSyncPage || syncProgress) && (
+        <div hidden={!onSyncPage}>
+          <Sync
+            key={account?.id ?? 'guest'}
+            {...feature}
+            onProgressChange={setSyncProgress}
+            hasLibraryReadScope={!!account && auth.hasLibraryReadScope()}
+            onResult={(result) => {
+              if (account) setLatestSync({ accountId: account.id, result })
+            }}
+            initialResult={
+              latestSync && latestSync.accountId === account?.id
+                ? latestSync.result
+                : undefined
+            }
+          />
+        </div>
       )}
     </Shell>
   )

@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  OperationProgress,
+  type ProgressUpdate,
+} from '../../components/OperationProgress'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Playlist, Spotify } from '../../services/spotify'
 import { accountStorage } from '../../services/storage'
 import {
@@ -79,7 +83,9 @@ function ImporterWorkflow({
   const [destination, setDestination] = useState('')
   const [playlistName, setPlaylistName] = useState('')
   const [busy, setBusy] = useState<'analyze' | 'import' | 'verify' | null>(null)
-  const [progress, setProgress] = useState('')
+  const [progress, setProgress] = useState<ProgressUpdate | null>(null)
+  const [analysisNote, setAnalysisNote] = useState('')
+  const [stopping, setStopping] = useState(false)
   const [error, setError] = useState('')
   const [playlistError, setPlaylistError] = useState('')
   const [pending, setPending] = useState(false)
@@ -87,6 +93,7 @@ function ImporterWorkflow({
   const [conflictSnapshot, setConflictSnapshot] = useState<string>()
   const [result, setResult] = useState<ImportResult | null>(null)
   const working = useRef<AbortController | null>(null)
+  const playlistRequest = useRef<AbortController | null>(null)
   const available = useRef(true)
   const sequence = useRef(0)
 
@@ -98,21 +105,33 @@ function ImporterWorkflow({
     }
   }, [])
 
-  useEffect(() => {
+  const refreshPlaylists = useCallback(async () => {
     if (!spotify) return
-    let latest = true
-    void spotify.ownedPlaylists().then(
-      (items) => {
-        if (latest) setPlaylists(items)
-      },
-      (reason) => {
-        if (latest) setPlaylistError(spotifyMessage(reason))
-      },
-    )
-    return () => {
-      latest = false
+    playlistRequest.current?.abort()
+    const controller = new AbortController()
+    playlistRequest.current = controller
+    setPlaylistError('')
+    setLoadingPlaylists(true)
+    try {
+      const items = await spotify.ownedPlaylists(controller.signal)
+      if (!controller.signal.aborted) setPlaylists(items)
+    } catch (reason) {
+      if (!controller.signal.aborted) setPlaylistError(spotifyMessage(reason))
+    } finally {
+      if (playlistRequest.current === controller) {
+        playlistRequest.current = null
+        setLoadingPlaylists(false)
+      }
     }
   }, [spotify])
+
+  useEffect(() => {
+    void refreshPlaylists()
+    return () => {
+      playlistRequest.current?.abort()
+      playlistRequest.current = null
+    }
+  }, [refreshPlaylists])
 
   useEffect(() => {
     if (!accountId || !destination || destination === 'new') return
@@ -137,26 +156,13 @@ function ImporterWorkflow({
     setMatches(null)
     setResult(null)
     setError('')
-    setProgress('')
+    setAnalysisNote('')
   }
 
   function changeInput(value: string) {
     clearReview()
     setMapping(null)
     setInput(value)
-  }
-
-  async function refreshPlaylists() {
-    if (!spotify) return
-    setPlaylistError('')
-    setLoadingPlaylists(true)
-    try {
-      setPlaylists(await spotify.ownedPlaylists())
-    } catch (reason) {
-      setPlaylistError(spotifyMessage(reason))
-    } finally {
-      setLoadingPlaylists(false)
-    }
   }
 
   async function analyze() {
@@ -172,27 +178,50 @@ function ImporterWorkflow({
         (left, right) =>
           Number(Boolean(rows[right].id)) - Number(Boolean(rows[left].id)),
       )
-    for (const [position, index] of orderedIndices.entries()) {
-      if (controller.signal.aborted) break
-      setProgress(`Analyzing ${position + 1} of ${rows.length} rows…`)
-      resolved[index] = await resolveRow(
-        rows[index],
-        spotify,
-        cleanOnly,
-        controller.signal,
-      )
+    const message = 'Analyzing track list…'
+    setProgress({ message, completed: 0, total: rows.length })
+    try {
+      for (const [position, index] of orderedIndices.entries()) {
+        if (controller.signal.aborted) break
+        resolved[index] = await resolveRow(
+          rows[index],
+          spotify,
+          cleanOnly,
+          controller.signal,
+        )
+        if (!controller.signal.aborted) {
+          setProgress({ message, completed: position + 1, total: rows.length })
+        }
+      }
+      if (!available.current) return
+      if (controller.signal.aborted) {
+        setAnalysisNote('Analysis cancelled.')
+      } else {
+        setMatches(resolved)
+        setAnalysisNote(
+          `Analyzed ${rows.length} ${rows.length === 1 ? 'row' : 'rows'}.`,
+        )
+      }
+    } catch (reason) {
+      if (available.current && !controller.signal.aborted)
+        setError(spotifyMessage(reason))
+    } finally {
+      finishOperation()
     }
+  }
+
+  function finishOperation() {
     working.current = null
     if (!available.current) return
     setBusy(null)
-    if (controller.signal.aborted) {
-      setProgress('Analysis cancelled.')
-      return
-    }
-    setMatches(resolved)
-    setProgress(
-      `Analyzed ${rows.length} ${rows.length === 1 ? 'row' : 'rows'}.`,
-    )
+    setStopping(false)
+    setProgress(null)
+  }
+
+  function stopOperation(message: string) {
+    working.current?.abort()
+    setStopping(true)
+    setProgress((current) => ({ ...current, message }))
   }
 
   function updateRow(index: number, changes: Partial<MatchRow>) {
@@ -250,34 +279,40 @@ function ImporterWorkflow({
     const controller = new AbortController()
     working.current = controller
     setBusy('import')
-    setProgress('Checking the destination…')
+    setProgress({ message: 'Checking the destination…' })
     setResult(null)
-    const output = await runImport({
-      spotify,
-      storage: accountStorage(accountId),
-      destination:
-        destination === 'new' ? { name: playlistName } : { id: destination },
-      matches,
-      skipDuplicates,
-      cancelled: () => controller.signal.aborted,
-      onProgress: (done, total) =>
-        setProgress(`Verified ${done} of ${total} tracks.`),
-    })
-    working.current = null
-    if (!available.current) return
-    setBusy(null)
-    setProgress('')
-    setResult(output)
-    setPending(output.needsRecovery)
-    if (destination === 'new' && output.destinationId) {
-      setDestination(output.destinationId)
-      await refreshPlaylists()
+    setPlaylistError('')
+    try {
+      const output = await runImport({
+        spotify,
+        storage: accountStorage(accountId),
+        destination:
+          destination === 'new' ? { name: playlistName } : { id: destination },
+        matches,
+        skipDuplicates,
+        cancelled: () => controller.signal.aborted,
+        onProgress: (update) => {
+          if (!controller.signal.aborted) setProgress(update)
+        },
+      })
+      if (!available.current) return
+      setResult(output)
+      setPending(output.needsRecovery)
+      if (destination === 'new' && output.destinationId) {
+        setDestination(output.destinationId)
+        void refreshPlaylists()
+      }
+    } catch (reason) {
+      if (available.current) setPlaylistError(importErrorMessage(reason))
+    } finally {
+      finishOperation()
     }
   }
 
   async function verify(reviewedSnapshot?: string) {
     if (!spotify || !accountId || !destination || busy) return
     setBusy('verify')
+    setProgress({ message: 'Verifying the previous import…' })
     setRecoveryMessage('')
     setPlaylistError('')
     try {
@@ -294,7 +329,7 @@ function ImporterWorkflow({
     } catch (reason) {
       setPlaylistError(importErrorMessage(reason))
     } finally {
-      setBusy(null)
+      finishOperation()
     }
   }
 
@@ -322,10 +357,21 @@ function ImporterWorkflow({
               const file = event.target.files?.[0]
               event.target.value = ''
               if (!file) return
+              const version = ++sequence.current
               try {
-                changeInput(await file.text())
+                const text = await file.text()
+                if (
+                  available.current &&
+                  version === sequence.current &&
+                  !working.current
+                )
+                  changeInput(text)
               } catch {
-                setError('This file could not be opened. Try pasting the list.')
+                if (available.current && version === sequence.current) {
+                  setError(
+                    'This file could not be opened. Try pasting the list.',
+                  )
+                }
               }
             }}
           />
@@ -440,26 +486,25 @@ function ImporterWorkflow({
             Connect Spotify to analyze
           </button>
         )}
+        {busy === 'analyze' && progress && (
+          <OperationProgress progress={progress}>
+            <button
+              className="button button--secondary"
+              type="button"
+              disabled={stopping}
+              onClick={() => stopOperation('Cancelling analysis…')}
+            >
+              Cancel analysis
+            </button>
+          </OperationProgress>
+        )}
+        {analysisNote && (
+          <p className="status" role="status">
+            {analysisNote}
+          </p>
+        )}
         {error && <p role="alert">{error}</p>}
       </section>
-      {progress && (
-        <p className="status" role="status">
-          {progress}
-        </p>
-      )}
-      {(busy === 'analyze' || busy === 'import') && (
-        <button
-          className="button button--secondary"
-          type="button"
-          onClick={() => {
-            working.current?.abort()
-            if (busy === 'import')
-              setProgress('Stopping after the current batch is verified…')
-          }}
-        >
-          {busy === 'import' ? 'Stop after current batch' : 'Cancel analysis'}
-        </button>
-      )}
       {matches && (
         <section className="panel stack" aria-labelledby="import-review">
           <h2 id="import-review">Review matches</h2>
@@ -596,6 +641,27 @@ function ImporterWorkflow({
           >
             Refresh playlists
           </button>
+          {loadingPlaylists && (
+            <OperationProgress
+              progress={{ message: 'Loading owned playlists…' }}
+            />
+          )}
+          {(busy === 'import' || busy === 'verify') && progress && (
+            <OperationProgress progress={progress}>
+              {busy === 'import' && (
+                <button
+                  className="button button--secondary"
+                  type="button"
+                  disabled={stopping}
+                  onClick={() =>
+                    stopOperation('Stopping at the next safe point…')
+                  }
+                >
+                  Stop after current batch
+                </button>
+              )}
+            </OperationProgress>
+          )}
           {playlistError && <p role="alert">{playlistError}</p>}
           {pending && (
             <button

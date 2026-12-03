@@ -835,3 +835,58 @@ label {
   height: 16px;
   filter: brightness(0) invert(1);
 }
+
+.operation-progress {
+  position: sticky;
+  top: 12px;
+  z-index: 10;
+  display: grid;
+  gap: 9px;
+  padding: 14px 16px;
+  color: #e6efdc;
+  background: #263125;
+  border: 1px solid #53654a;
+  box-shadow: 0 6px 18px #0006;
+}
+.operation-progress__heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.operation-progress__count {
+  flex: none;
+  color: #d5ef80;
+  font-variant-numeric: tabular-nums;
+}
+.operation-progress__bar {
+  display: block;
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  border: 0;
+  border-radius: 3px;
+  overflow: hidden;
+  background: #465142;
+  color: #d5ef80;
+}
+.operation-progress__bar::-webkit-progress-bar { background: #465142; border-radius: 3px; }
+.operation-progress__bar::-webkit-progress-value { background: #d5ef80; border-radius: 3px; }
+.operation-progress__bar::-moz-progress-bar { background: #d5ef80; border-radius: 3px; }
+.operation-progress__bar:indeterminate {
+  background: repeating-linear-gradient(90deg, #d5ef80 0 20%, #465142 20% 40%);
+  background-size: 200% 100%;
+  animation: operation-progress-slide 2s linear infinite;
+}
+.operation-progress__bar:indeterminate::-webkit-progress-bar { background: transparent; }
+.operation-progress__bar:indeterminate::-moz-progress-bar { background: transparent; }
+.operation-progress__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+@keyframes operation-progress-slide { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .operation-progress__bar:indeterminate { animation: none; }
+}
+@media (max-width: 700px) {
+  .operation-progress { top: 6px; padding: 12px; }
+}

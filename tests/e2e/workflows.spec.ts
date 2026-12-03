@@ -179,11 +179,52 @@ async function mockSpotify(
   return { writes, playlists, savedRequests, authorizationScopes }
 }
 
+test('shows indeterminate progress until Spotify returns the playlist list', async ({
+  page,
+}) => {
+  await mockSpotify(page)
+  let releaseList!: () => void
+  const listGate = new Promise<void>((resolve) => {
+    releaseList = resolve
+  })
+  await page.route('**/v1/me/playlists?**', async (route) => {
+    await listGate
+    await route.fallback()
+  })
+  await page.goto('#/sync')
+  const progress = page.getByRole('progressbar', { name: /Loading playlists/ })
+  try {
+    await expect(progress).toBeVisible()
+    await expect(progress).not.toHaveAttribute('value', /.+/)
+  } finally {
+    releaseList()
+  }
+  await expect(progress).toHaveCount(0)
+})
+
 test('imports a reviewed track into an owned playlist', async ({ page }) => {
   const { writes } = await mockSpotify(page)
+  let releaseSearch!: () => void
+  const searchGate = new Promise<void>((resolve) => {
+    releaseSearch = resolve
+  })
+  await page.route('**/v1/search?**', async (route) => {
+    await searchGate
+    await route.fallback()
+  })
   await page.goto('#/importer')
   await page.getByLabel('Paste tracks').fill('1. Yellow - Coldplay')
   await page.getByRole('button', { name: 'Analyze tracks' }).click()
+  try {
+    const progress = page.getByRole('progressbar', {
+      name: /Analyzing track list/,
+    })
+    await expect(progress).toBeVisible()
+    await expect(progress).toHaveAttribute('value', '0')
+    await expect(progress).toHaveAttribute('max', '1')
+  } finally {
+    releaseSearch()
+  }
   await expect(
     page.getByRole('heading', { name: 'Review matches' }),
   ).toBeVisible()

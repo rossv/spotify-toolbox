@@ -28,6 +28,8 @@ Select **Refresh** beside the linked playlist when ready. If a populated playlis
 
 ## Investigate a partial clean sync
 
+During a sync or import, the progress bar names the current step. Counts refer to that step, such as source entries read or destination tracks confirmed. Steps that are waiting for Spotify show an animated bar. You can follow a running clean sync from another Toolbox screen and return to its controls.
+
 Open **Clean playlist sync**, choose **Manage** for the existing clean copy, and select **Inspect destination**. Use the same browser and Spotify account that ran the sync. Inspection reads the current destination and compares it with the ordered target saved before the interrupted write. Missing, extra and out-of-order items can explain a discrepancy even when two counts match. An older run may have no recorded source count or filtering breakdown.
 
 If **After batch** matches and the live tracks are the start of the planned sequence, select **Refresh** beside the same clean copy. Refresh reads the source and destination again. If that sequence still matches, it keeps those tracks and appends the remainder in order.

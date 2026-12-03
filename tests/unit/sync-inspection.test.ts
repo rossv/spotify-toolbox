@@ -108,10 +108,12 @@ describe('partial sync inspection', () => {
   it('compares observed occurrences and order against the final desired sequence', async () => {
     await storage.putOperation(operation)
     const liveApi = spotify()
+    const onProgress = vi.fn()
     const result = await inspectSync(storage, destinationId, {
       spotify: liveApi,
+      onProgress,
     })
-    expect(liveApi.readPlaylist).toHaveBeenCalledWith(destinationId, undefined)
+    expect(liveApi.readPlaylist).toHaveBeenCalledWith(destinationId, undefined, onProgress)
     expect(result.live).toEqual({
       uris: actual,
       snapshot: 'verified-snapshot',

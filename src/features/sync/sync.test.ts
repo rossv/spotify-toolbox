@@ -9,7 +9,7 @@ import {
   type Track,
 } from '../../services/spotify'
 import { AccountStorage, ToolboxDatabase } from '../../services/storage'
-import { SyncService } from './index'
+import { SyncService, type SyncProgress } from './index'
 
 const sourceId = 'S'.repeat(22)
 const destinationId = 'D'.repeat(22)
@@ -72,6 +72,13 @@ function mockSpotify() {
       ...tracks,
     ])
   }
+  const readWithProgress = (id: string, onPage?: (completed: number, total: number) => void) => {
+    const result = read(id)
+    const total = result.items.length
+    if (total > 50) onPage?.(50, total)
+    onPage?.(total, total)
+    return result
+  }
   const api = {
     me: vi.fn(async () => account),
     likedSongsCount: async () => 0,
@@ -80,8 +87,12 @@ function mockSpotify() {
       [...playlists.values()].map(({ playlist }) => playlist),
     ),
     playlist: vi.fn(async (id: string) => read(id).playlist),
-    readPlaylist: vi.fn(async (id: string) => read(id)),
-    readLikedSongs: vi.fn(async () => read(LIKED_SONGS_ID)),
+    readPlaylist: vi.fn<Spotify['readPlaylist']>(async (id, _signal, onPage) =>
+      readWithProgress(id, onPage),
+    ),
+    readLikedSongs: vi.fn<Spotify['readLikedSongs']>(async (_account, _signal, onPage) =>
+      readWithProgress(LIKED_SONGS_ID, onPage),
+    ),
     createPlaylist: vi.fn(async (name: string): Promise<Playlist> => {
       write(destinationId, [])
       const result = playlists.get(destinationId)!.playlist
@@ -347,6 +358,25 @@ describe('clean playlist sync', () => {
     expect(mock.api.readLikedSongs).toHaveBeenCalledTimes(2)
     expect(mock.api.append).toHaveBeenCalledTimes(1)
     expect(mock.api.replace).not.toHaveBeenCalled()
+  })
+
+  it('reports both Liked Songs reads before creating a destination', async () => {
+    const songs = Array.from({ length: 52 }, (_, index) => track(index + 1))
+    const progress = vi.fn<SyncProgress>()
+    mock.write(LIKED_SONGS_ID, songs)
+    await service.create(LIKED_SONGS_ID, undefined, undefined, progress)
+    expect(progress.mock.calls).toEqual([
+      ['Checking account and source'],
+      ['Reading Liked Songs'],
+      ['Reading Liked Songs', 50, 52],
+      ['Reading Liked Songs', 52, 52],
+      ['Checking that Liked Songs is unchanged'],
+      ['Checking that Liked Songs is unchanged', 50, 52],
+      ['Checking that Liked Songs is unchanged', 52, 52],
+      ['Creating the clean copy'],
+    ])
+    expect(mock.api.readLikedSongs).toHaveBeenCalledTimes(2)
+    expect(mock.api.createPlaylist).toHaveBeenCalledTimes(1)
   })
 
   it('does not create a destination for an incomplete, drifting, or cancelled library read', async () => {
@@ -684,7 +714,16 @@ describe('clean playlist sync', () => {
       desired,
     })
 
-    expect(await refresh()).toMatchObject({
+    const progress = vi.fn<SyncProgress>()
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementationOnce(async (id, uris) => {
+      expect(progress.mock.lastCall).toEqual([
+        'Adding tracks 201–300 of 1180 to the clean copy', 200, 1180,
+      ])
+      expect(progress).not.toHaveBeenCalledWith('Updating the clean copy', 300, 1180)
+      return append(id, uris)
+    })
+    expect(await service.refresh(destinationId, { onProgress: progress })).toMatchObject({
       status: 'success',
       counts: { added: 980, removed: 0, inferred: 0 },
       report: {
@@ -694,6 +733,12 @@ describe('clean playlist sync', () => {
         destination: { count: 1180, freshness: 'final', verified: true },
       },
     })
+    expect(progress).toHaveBeenCalledWith('Reading Liked Songs', 50, 1180)
+    expect(progress).toHaveBeenCalledWith('Reading destination playlist', 50, 200)
+    expect(progress).toHaveBeenCalledWith('Checking that Liked Songs is unchanged', 50, 1180)
+    expect(progress).toHaveBeenCalledWith('Updating the clean copy', 300, 1180)
+    expect(progress).toHaveBeenCalledWith('Verifying destination track order', 50, 1180)
+    expect(progress).toHaveBeenCalledWith('Verifying Liked Songs', 50, 1180)
     const writes = mock.api.append.mock.calls
     expect(writes.every(([id]) => id === destinationId)).toBe(true)
     expect(writes.map(([, batch]) => batch.length)).toEqual([

@@ -5,6 +5,7 @@ type DashboardProps = {
   onConnect: () => void
   managed: { id: string; name: string }[]
   onRefresh: (id: string) => void
+  refreshing: boolean
 }
 
 export function Dashboard({
@@ -12,6 +13,7 @@ export function Dashboard({
   onConnect,
   managed,
   onRefresh,
+  refreshing,
 }: DashboardProps) {
   return (
     <div className="dashboard">
@@ -109,6 +111,7 @@ export function Dashboard({
                 <button
                   className="button button--secondary"
                   onClick={() => onRefresh(item.id)}
+                  disabled={refreshing}
                 >
                   Refresh
                 </button>

@@ -180,7 +180,7 @@ describe('journaled importer', () => {
     }
   })
 
-  function run(matches: MatchRow[], skipDuplicates = true) {
+  function run(matches: MatchRow[], skipDuplicates = true, onProgress = vi.fn()) {
     return runImport({
       spotify,
       storage,
@@ -188,7 +188,7 @@ describe('journaled importer', () => {
       matches,
       skipDuplicates,
       cancelled: () => false,
-      onProgress: vi.fn(),
+      onProgress,
     })
   }
 
@@ -201,7 +201,19 @@ describe('journaled importer', () => {
       ),
       match('new4', 103),
     ]
-    const result = await run(matches)
+    const onProgress = vi.fn()
+    const result = await run(matches, true, onProgress)
+    expect(onProgress.mock.calls.map(([update]) => update)).toEqual([
+      { message: 'Reading the destination playlist…' },
+      { message: 'Checking the destination before the next batch…', completed: 0, total: 101 },
+      { message: 'Adding a batch of tracks…', completed: 0, total: 101 },
+      { message: 'Verifying the batch in Spotify…', completed: 0, total: 101 },
+      { message: 'Batch verified.', completed: 100, total: 101 },
+      { message: 'Checking the destination before the next batch…', completed: 100, total: 101 },
+      { message: 'Adding a batch of tracks…', completed: 100, total: 101 },
+      { message: 'Verifying the batch in Spotify…', completed: 100, total: 101 },
+      { message: 'Batch verified.', completed: 101, total: 101 },
+    ])
     expect(result.status).toBe('success')
     expect(
       result.rows

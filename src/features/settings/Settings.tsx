@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Download, FileUp, Plug } from 'lucide-react'
 import type { Account, Spotify } from '../../services/spotify'
 import { accountStorage } from '../../services/storage'
+import { OperationProgress } from '../../components/OperationProgress'
 import { Button } from '../../components/ui/button'
 
 interface SettingsProps {
@@ -26,9 +27,10 @@ export function Settings({
   const [mode, setMode] = useState<'merge' | 'replace'>('merge')
   const [confirm, setConfirm] = useState<'restore' | 'reset' | null>(null)
   const [result, setResult] = useState('')
-  const [working, setWorking] = useState(false)
-  async function run(task: () => Promise<string>) {
-    setWorking(true)
+  const [taskLabel, setTaskLabel] = useState('')
+  const working = taskLabel !== ''
+  async function run(label: string, task: () => Promise<string>) {
+    setTaskLabel(label)
     setResult('')
     try {
       setResult(await task())
@@ -39,7 +41,7 @@ export function Settings({
           : 'The operation could not finish.',
       )
     } finally {
-      setWorking(false)
+      setTaskLabel('')
       setConfirm(null)
     }
   }
@@ -51,6 +53,7 @@ export function Settings({
         <h1>Settings</h1>
         <p>Manage your Spotify connection and this browser’s playlist rules.</p>
       </header>
+      {working && <OperationProgress progress={{ message: taskLabel }} />}
       <section className="panel settings-section">
         <h2>
           <Plug size={22} aria-hidden="true" /> Spotify connection
@@ -141,7 +144,7 @@ export function Settings({
               variant="secondary"
               disabled={working}
               onClick={() =>
-                void run(async () => {
+                void run('Exporting configuration…', async () => {
                   const backup = await store.exportBackup()
                   const url = URL.createObjectURL(
                     new Blob([JSON.stringify(backup, null, 2)], {
@@ -208,31 +211,34 @@ export function Settings({
                   <Button
                     disabled={working}
                     onClick={() =>
-                      void run(async () => {
-                        if (!file || file.size > 10 * 1024 * 1024)
-                          throw new Error(
-                            'Choose a JSON file smaller than 10 MB.',
+                      void run(
+                        'Checking ownership and restoring the backup…',
+                        async () => {
+                          if (!file || file.size > 10 * 1024 * 1024)
+                            throw new Error(
+                              'Choose a JSON file smaller than 10 MB.',
+                            )
+                          let data: unknown
+                          try {
+                            data = JSON.parse(await file.text())
+                          } catch {
+                            throw new Error('Choose a valid JSON backup.')
+                          }
+                          const current = await spotify.me()
+                          if (current.id !== account.id)
+                            throw new Error(
+                              'The active Spotify account changed. Reconnect first.',
+                            )
+                          await store.restoreBackup(
+                            data,
+                            mode,
+                            async (id) =>
+                              (await spotify.playlist(id)).ownerId ===
+                              (current.userId ?? current.id),
                           )
-                        let data: unknown
-                        try {
-                          data = JSON.parse(await file.text())
-                        } catch {
-                          throw new Error('Choose a valid JSON backup.')
-                        }
-                        const current = await spotify.me()
-                        if (current.id !== account.id)
-                          throw new Error(
-                            'The active Spotify account changed. Reconnect first.',
-                          )
-                        await store.restoreBackup(
-                          data,
-                          mode,
-                          async (id) =>
-                            (await spotify.playlist(id)).ownerId ===
-                            (current.userId ?? current.id),
-                        )
-                        return 'Backup restored. Open Clean playlist sync to verify the restored relationships.'
-                      })
+                          return 'Backup restored. Open Clean playlist sync to verify the restored relationships.'
+                        },
+                      )
                     }
                   >
                     Confirm {mode}
@@ -267,7 +273,7 @@ export function Settings({
                   variant="danger"
                   disabled={working}
                   onClick={() =>
-                    void run(async () => {
+                    void run('Clearing local account data…', async () => {
                       await store.reset()
                       return 'Local account data cleared.'
                     })
@@ -292,8 +298,8 @@ export function Settings({
           </p>
         )}
       </section>
-      <div aria-live="polite" className={working || result ? 'notice' : ''}>
-        {working ? 'Checking your configuration…' : result}
+      <div aria-live="polite" className={result ? 'notice' : ''}>
+        {result}
       </div>
     </section>
   )

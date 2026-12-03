@@ -43,14 +43,24 @@ export interface PlaylistRead {
   items: PlaylistItem[]
 }
 
+type PageProgress = (completed: number, total: number) => void
+
 export interface Spotify {
   me(signal?: AbortSignal): Promise<Account>
   ownedPlaylists(signal?: AbortSignal): Promise<Playlist[]>
   likedSongsCount(signal?: AbortSignal): Promise<number>
   playlistCount(id: string, signal?: AbortSignal): Promise<number>
   playlist(id: string, signal?: AbortSignal): Promise<Playlist>
-  readPlaylist(id: string, signal?: AbortSignal): Promise<PlaylistRead>
-  readLikedSongs(account: Account, signal?: AbortSignal): Promise<PlaylistRead>
+  readPlaylist(
+    id: string,
+    signal?: AbortSignal,
+    onPage?: PageProgress,
+  ): Promise<PlaylistRead>
+  readLikedSongs(
+    account: Account,
+    signal?: AbortSignal,
+    onPage?: PageProgress,
+  ): Promise<PlaylistRead>
   search(query: string, signal?: AbortSignal): Promise<Track[]>
   track(id: string, signal?: AbortSignal): Promise<Track>
   createPlaylist(name: string, signal?: AbortSignal): Promise<Playlist>
@@ -226,12 +236,17 @@ export class SpotifyService implements Spotify {
     return result
   }
 
-  async readPlaylist(id: string, signal?: AbortSignal): Promise<PlaylistRead> {
+  async readPlaylist(
+    id: string,
+    signal?: AbortSignal,
+    onPage?: PageProgress,
+  ): Promise<PlaylistRead> {
     const before = await this.playlist(id, signal)
     const items = await this.pages(
       '/v1/playlists/' + pathId(id) + '/items',
       decodeItem,
       signal,
+      onPage,
       'episode',
     )
     const after = await this.playlist(id, signal)
@@ -250,6 +265,7 @@ export class SpotifyService implements Spotify {
   async readLikedSongs(
     account: Account,
     signal?: AbortSignal,
+    onPage?: PageProgress,
   ): Promise<PlaylistRead> {
     const ownerId = account.userId ?? account.id
     const verifyOwner = async () => {
@@ -273,6 +289,7 @@ export class SpotifyService implements Spotify {
         return decodeItem(entry)
       },
       signal,
+      onPage,
     )
     await verifyOwner()
 
@@ -387,6 +404,7 @@ export class SpotifyService implements Spotify {
     path: string,
     decode: (item: unknown) => T,
     signal?: AbortSignal,
+    onPage?: PageProgress,
     additionalType?: string,
   ): Promise<T[]> {
     const items: T[] = []
@@ -416,26 +434,29 @@ export class SpotifyService implements Spotify {
         (data.next === null) !== (items.length === total)
       )
         throw invalidPayload()
-      if (data.next === null) return items
-
-      let url: URL
-      try {
-        url = new URL(data.next, SPOTIFY_API_URL)
-      } catch {
-        throw invalidPayload()
+      if (data.next !== null) {
+        let url: URL
+        try {
+          url = new URL(data.next, SPOTIFY_API_URL)
+        } catch {
+          throw invalidPayload()
+        }
+        const offsets = url.searchParams.getAll('offset')
+        if (
+          data.items.length === 0 ||
+          url.origin !== SPOTIFY_API_URL ||
+          url.pathname !== path ||
+          url.username ||
+          url.password ||
+          url.hash ||
+          offsets.length !== 1 ||
+          offsets[0] !== String(items.length)
+        )
+          throw invalidPayload()
       }
-      const offsets = url.searchParams.getAll('offset')
-      if (
-        data.items.length === 0 ||
-        url.origin !== SPOTIFY_API_URL ||
-        url.pathname !== path ||
-        url.username ||
-        url.password ||
-        url.hash ||
-        offsets.length !== 1 ||
-        offsets[0] !== String(items.length)
-      )
-        throw invalidPayload()
+      signal?.throwIfAborted()
+      onPage?.(items.length, total)
+      if (data.next === null) return items
     }
   }
 }

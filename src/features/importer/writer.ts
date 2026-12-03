@@ -1,3 +1,4 @@
+import type { ProgressUpdate } from '../../components/OperationProgress'
 import Papa from 'papaparse'
 import {
   PLAYLIST_WRITE_LIMIT,
@@ -109,7 +110,7 @@ export async function runImport({
   matches: MatchRow[]
   skipDuplicates: boolean
   cancelled: () => boolean
-  onProgress: (done: number, total: number) => void
+  onProgress: (update: ProgressUpdate) => void
 }): Promise<ImportResult> {
   const rows = reviewReport(matches)
   let destinationId = 'id' in destination ? destination.id : undefined
@@ -128,6 +129,7 @@ export async function runImport({
       if ('name' in destination) {
         let created
         try {
+          onProgress({ message: 'Creating a private playlist…' })
           created = await spotify.createPlaylist(destination.name.trim())
         } catch (error) {
           throw new Error(
@@ -145,6 +147,7 @@ export async function runImport({
           stopped = true
           return
         }
+        onProgress({ message: 'Reading the destination playlist…' })
         await protectDestination(storage, id)
         let read = await readOwned(spotify, account, id)
         let before = sequence(read)
@@ -168,7 +171,7 @@ export async function runImport({
             seen.add(match.selected.uri)
           }
         }
-        onProgress(0, planned.length)
+        const total = planned.length
         for (
           let index = 0;
           index < planned.length;
@@ -178,6 +181,11 @@ export async function runImport({
             stopped = true
             break
           }
+          onProgress({
+            message: 'Checking the destination before the next batch…',
+            completed: index,
+            total,
+          })
           const latest = await spotify.playlist(id)
           guardOwner(latest.ownerId, account)
           if (
@@ -211,10 +219,20 @@ export async function runImport({
           let appendError: unknown
           let snapshot: string | undefined
           try {
+            onProgress({
+              message: 'Adding a batch of tracks…',
+              completed: index,
+              total,
+            })
             snapshot = await spotify.append(id, uris)
           } catch (error) {
             appendError = error
           }
+          onProgress({
+            message: 'Verifying the batch in Spotify…',
+            completed: index,
+            total,
+          })
           const check = await readOwned(spotify, account, id).catch(
             () => undefined,
           )
@@ -233,7 +251,11 @@ export async function runImport({
           for (const { report } of batch) report.status = 'imported'
           await storage.clearOperation(id)
           needsRecovery = false
-          onProgress(index + batch.length, planned.length)
+          onProgress({
+            message: 'Batch verified.',
+            completed: index + batch.length,
+            total,
+          })
         }
       })
     }

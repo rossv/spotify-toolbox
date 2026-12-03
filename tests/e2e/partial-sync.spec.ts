@@ -135,11 +135,43 @@ test('inspects a partial sync after reload and resumes the same playlist on Refr
 }) => {
   const { writes, destinationItems, blockSourcePicker } =
     await mockPartialSync(page)
+  let releaseBatch!: () => void
+  const batchGate = new Promise<void>((resolve) => {
+    releaseBatch = resolve
+  })
+  await page.route('**/playlists/clean/items', async (route) => {
+    if (route.request().method() === 'POST' && writes.length === 1)
+      await batchGate
+    await route.fallback()
+  })
   await page.goto('#/sync')
   await page
     .getByRole('combobox', { name: 'Source', exact: true })
     .selectOption('source')
   await page.getByRole('button', { name: 'Create and refresh' }).click()
+  try {
+    const progress = page.getByRole('progressbar', {
+      name: /Adding tracks 101–102/,
+    })
+    await expect(progress).toBeVisible()
+    await expect(progress).toHaveAttribute('value', '100')
+    await expect(progress).toHaveAttribute('max', '102')
+    await page.evaluate(() => {
+      window.location.hash = '#/activity'
+    })
+    await expect(
+      page.getByRole('heading', { name: 'Activity', exact: true }),
+    ).toBeVisible()
+    await expect(progress).toHaveAttribute('value', '100')
+    await page
+      .getByRole('link', { name: 'Return to Clean Playlist Sync' })
+      .click()
+    await expect(
+      page.getByRole('heading', { name: 'Clean Playlist Sync', exact: true }),
+    ).toBeVisible()
+  } finally {
+    releaseBatch()
+  }
   await expect.poll(() => writes.length).toBe(2)
   expect(writes.map((item) => item.uris.length)).toEqual([100, 2])
   expect(destinationItems).toHaveLength(100)
@@ -148,6 +180,7 @@ test('inspects a partial sync after reload and resumes the same playlist on Refr
     diagnostics.getByText('Checking an uncertain write'),
   ).toBeVisible()
   await expect(diagnostics.getByText(/HTTP 503/)).toBeVisible()
+  await expect(page.getByRole('progressbar')).toHaveCount(0)
   const row = page.getByRole('row').filter({ hasText: 'Long source (Clean)' })
   await expect(row.getByRole('cell').nth(0)).toContainText('100 tracks')
   await expect(row.getByRole('cell').nth(1)).toContainText('104 tracks')
