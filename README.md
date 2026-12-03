@@ -18,6 +18,12 @@ A personal playlist workspace built with React, TypeScript and Vite for [GitHub 
 - **Managing changes** lets you exclude or restore tracks and review substitutions. A complete removal from a verified destination can become an exclusion. Ambiguous differences, large removals, missing baselines and uncertain writes may require review. An accepted repair can remove manual additions from the destination. Avoid editing the same playlist elsewhere during a refresh.
 - **Activity and backup** are local to the Spotify account and browser origin. Export configuration in Settings before switching browsers or clearing data. Restore validates ownership and makes imported baselines stale until verified. Clear local data in Settings to remove that account’s configuration and history.
 
+## Use an existing clean playlist on another computer
+
+Sign in to the same Spotify account and open **Clean Playlist Sync**. Select the original source, such as **Liked Songs**. Under **Destination setup**, choose **Use an existing playlist**, select your clean copy, and click **Link existing playlist**. The link is saved in this browser. Your Spotify playlist keeps its ID, URL and contents.
+
+Select **Refresh** beside the linked playlist when ready. If a populated playlist differs from the planned clean copy, the first refresh pauses for review. Choosing **Continue with repair** can remove extra tracks and restore missing ones. To bring over custom exclusions and alternative selections, export a configuration backup from **Settings** on the original computer and restore it on the new one.
+
 ## Investigate a partial clean sync
 
 Open **Clean playlist sync**, choose **Manage** for the existing clean copy, and select **Inspect destination**. Use the same browser and Spotify account that ran the sync. Inspection reads the current destination and compares it with the ordered target saved before the interrupted write. Missing, extra and out-of-order items can explain a discrepancy even when two counts match. An older run may have no recorded source count or filtering breakdown.

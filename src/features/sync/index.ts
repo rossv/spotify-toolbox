@@ -289,19 +289,88 @@ export class SyncService {
           'Spotify returned a destination already in use. No relationship was saved.',
         )
       }
-      const relationship: ManagedPlaylist = {
-        id: destination.id,
-        sourceId,
-        destinationId: destination.id,
-        sourceName: source.playlist.name,
-        destinationName: destination.name || destinationName,
-        alternativesEnabled: false,
-        rulesVersion: 1,
-        createdAt: Date.now(),
-      }
-      await this.storage.putManagedPlaylist(relationship)
-      return relationship
+      return this.saveRelationship(source.playlist, {
+        ...destination,
+        name: destination.name || destinationName,
+      })
     })
+  }
+
+  async linkExisting(
+    sourceId: string,
+    destinationId: string,
+    signal?: AbortSignal,
+  ): Promise<ManagedPlaylist> {
+    const playlistId = /^[A-Za-z0-9]+$/
+    if (
+      sourceId === destinationId ||
+      !playlistId.test(destinationId) ||
+      (sourceId !== LIKED_SONGS_ID && !playlistId.test(sourceId))
+    ) {
+      throw new SyncError(
+        'Select a valid source and a different Spotify playlist as the destination.',
+      )
+    }
+
+    return this.storage.withDestinationLock(destinationId, async () => {
+      const account = await this.account(signal)
+      const relationships = await this.storage.listManagedPlaylists()
+      if (relationships.some((entry) => entry.destinationId === sourceId)) {
+        throw new SyncError(
+          'Select a source that is outside the managed destinations.',
+        )
+      }
+      if (
+        relationships.some(
+          (entry) =>
+            entry.destinationId === destinationId ||
+            entry.sourceId === destinationId,
+        )
+      ) {
+        throw new SyncError(
+          'This playlist is already a managed source or destination.',
+        )
+      }
+      if (
+        (await this.storage.getOperation(sourceId)) ||
+        (await this.storage.getOperation(destinationId))
+      ) {
+        throw new SyncError(
+          'Resolve unfinished operations on the selected playlists before linking.',
+        )
+      }
+
+      // Liked Songs belongs to the authenticated account and has no playlist metadata endpoint.
+      let source = { id: LIKED_SONGS_ID, name: 'Liked Songs' }
+      if (sourceId !== LIKED_SONGS_ID) {
+        const playlist = await this.api.playlist(sourceId, signal)
+        requireOwner(playlist, sourceId, account)
+        source = playlist
+      }
+      const destination = await this.api.playlist(destinationId, signal)
+      requireOwner(destination, destinationId, account)
+      signal?.throwIfAborted()
+
+      return this.saveRelationship(source, destination)
+    })
+  }
+
+  private async saveRelationship(
+    source: Pick<Playlist, 'id' | 'name'>,
+    destination: Pick<Playlist, 'id' | 'name'>,
+  ): Promise<ManagedPlaylist> {
+    const relationship: ManagedPlaylist = {
+      id: destination.id,
+      sourceId: source.id,
+      destinationId: destination.id,
+      sourceName: source.name,
+      destinationName: destination.name,
+      alternativesEnabled: false,
+      rulesVersion: 1,
+      createdAt: Date.now(),
+    }
+    await this.storage.putManagedPlaylist(relationship)
+    return relationship
   }
 
   async exclude(

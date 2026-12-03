@@ -216,6 +216,59 @@ test('creates a clean copy and refreshes unchanged without writing', async ({
   await expect(page.getByText('No custom exclusions.')).toBeVisible()
 })
 
+test('links an existing clean copy on a fresh browser and reviews the first change', async ({
+  page,
+}) => {
+  const { writes, playlists, savedRequests } = await mockSpotify(page)
+  const otherTrack = {
+    ...track,
+    id: 'B'.repeat(22),
+    uri: `spotify:track:${'B'.repeat(22)}`,
+  }
+  const existing = playlists[1]
+  existing.id = 'D'.repeat(22)
+  existing.name = 'Liked Songs (Clean)'
+  existing.items = [otherTrack]
+  await page.goto('#/sync')
+  const source = page.getByRole('combobox', { name: 'Source', exact: true })
+  await source.selectOption('source')
+  const setup = page.getByRole('combobox', { name: 'Destination setup' })
+  await setup.selectOption({ label: 'Use an existing playlist' })
+  const destination = page.getByRole('combobox', {
+    name: 'Existing destination playlist',
+  })
+  const linkButton = page.getByRole('button', {
+    name: 'Link existing playlist',
+  })
+  await expect(linkButton).toBeDisabled()
+  await expect(destination.locator('option[value="source"]')).toHaveCount(0)
+  await source.selectOption('library:liked-songs')
+  await destination.selectOption(existing.id)
+  await page.getByRole('button', { name: 'Enable Liked Songs' }).click()
+  await expect(destination).toHaveValue(existing.id)
+  await linkButton.click()
+  const row = page.getByRole('row').filter({ hasText: existing.name })
+  await expect(row.getByRole('link', { name: existing.name })).toHaveAttribute(
+    'href',
+    `https://open.spotify.com/playlist/${existing.id}`,
+  )
+  await page.reload()
+  await row.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(
+    page.getByRole('heading', { name: 'Review required' }),
+  ).toBeVisible()
+  expect(playlists).toHaveLength(2)
+  expect(writes).toEqual([])
+  expect(existing.items).toEqual([otherTrack])
+  await page.getByRole('button', { name: 'Continue with repair' }).click()
+  await expect(page.getByText('Destination synced and verified.')).toBeVisible()
+  expect(writes).toEqual([
+    { id: existing.id, method: 'PUT', uris: [track.uri] },
+  ])
+  expect(existing.items).toEqual([track])
+  expect(savedRequests.every((method) => method === 'GET')).toBe(true)
+})
+
 test('upgrades a legacy session and syncs Liked Songs without modifying the library', async ({
   page,
 }) => {

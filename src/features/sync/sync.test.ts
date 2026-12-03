@@ -137,6 +137,122 @@ describe('clean playlist sync', () => {
     await database.delete()
   })
 
+  it('links an existing owned playlist locally and reviews differences on first refresh', async () => {
+    mock.write(sourceId, [a, b])
+    mock.write(destinationId, [b])
+
+    const linked = await service.linkExisting(sourceId, destinationId)
+    expect(linked).toMatchObject({
+      id: destinationId,
+      sourceId,
+      destinationId,
+      sourceName: 'Source',
+      destinationName: 'Destination',
+      alternativesEnabled: false,
+      rulesVersion: 1,
+    })
+    expect(await storage.getManagedPlaylist(destinationId)).toEqual(linked)
+    expect(await storage.getSyncState(destinationId)).toBeUndefined()
+    expect(await refresh()).toMatchObject({
+      status: 'review',
+      review: { reason: 'stale-baseline', canAcceptRemovals: false },
+    })
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+    expect(mock.api.createPlaylist).not.toHaveBeenCalled()
+    expect(mock.api.append).not.toHaveBeenCalled()
+    expect(mock.api.replace).not.toHaveBeenCalled()
+  })
+
+  it('links Liked Songs and establishes a verified baseline on a matching refresh', async () => {
+    mock.write(LIKED_SONGS_ID, [a, explicit, b])
+    mock.write(destinationId, [a, b])
+
+    await expect(
+      service.linkExisting(LIKED_SONGS_ID, destinationId),
+    ).resolves.toMatchObject({
+      sourceId: LIKED_SONGS_ID,
+      sourceName: 'Liked Songs',
+      destinationId,
+    })
+    expect(await refresh()).toMatchObject({ status: 'no-change' })
+    expect((await storage.getSyncState(destinationId))?.mappings).toEqual([
+      { originalId: a.id, uri: a.uri },
+      { originalId: b.id, uri: b.uri },
+    ])
+    expect(mock.api.createPlaylist).not.toHaveBeenCalled()
+    expect(mock.api.append).not.toHaveBeenCalled()
+    expect(mock.api.replace).not.toHaveBeenCalled()
+  })
+
+  it('rejects linking malformed, non-owned, and same-playlist selections', async () => {
+    mock.write(sourceId, [a], 'someone-else')
+    mock.write(destinationId, [b])
+    await expect(service.linkExisting(sourceId, destinationId)).rejects.toThrow(
+      'ownership',
+    )
+    mock.write(sourceId, [a])
+    mock.write(destinationId, [b], 'someone-else')
+    await expect(service.linkExisting(sourceId, destinationId)).rejects.toThrow(
+      'ownership',
+    )
+    await expect(service.linkExisting(sourceId, sourceId)).rejects.toThrow(
+      'different Spotify playlist',
+    )
+    await expect(
+      service.linkExisting(sourceId, LIKED_SONGS_ID),
+    ).rejects.toThrow('different Spotify playlist')
+    await expect(
+      service.linkExisting('../invalid', destinationId),
+    ).rejects.toThrow('valid source')
+    expect(await storage.listManagedPlaylists()).toEqual([])
+  })
+
+  it('rejects linking under the wrong account or with a pending operation on either playlist', async () => {
+    mock.write(sourceId, [a])
+    mock.write(destinationId, [b])
+    mock.api.me.mockResolvedValueOnce({ ...account, id: 'different-account' })
+    await expect(service.linkExisting(sourceId, destinationId)).rejects.toThrow(
+      'connected Spotify account',
+    )
+    for (const playlistId of [sourceId, destinationId]) {
+      await storage.putOperation({
+        kind: 'import',
+        destinationId: playlistId,
+        before: [],
+        after: [a.uri],
+      })
+      await expect(
+        service.linkExisting(sourceId, destinationId),
+      ).rejects.toThrow('unfinished operations')
+      await storage.clearOperation(playlistId)
+    }
+    expect(await storage.listManagedPlaylists()).toEqual([])
+  })
+
+  it('serializes linking and rejects overlaps from a concurrent registration', async () => {
+    const otherId = 'O'.repeat(22)
+    mock.write(sourceId, [a])
+    mock.write(destinationId, [b])
+    mock.write(otherId, [])
+    const results = await Promise.allSettled([
+      service.linkExisting(sourceId, destinationId),
+      service.linkExisting(otherId, destinationId),
+    ])
+    expect(results.map(({ status }) => status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ])
+    const [saved] = await storage.listManagedPlaylists()
+    expect(saved.destinationId).toBe(destinationId)
+    await expect(service.linkExisting(destinationId, otherId)).rejects.toThrow(
+      'outside the managed destinations',
+    )
+    await expect(
+      service.linkExisting(LIKED_SONGS_ID, saved.sourceId),
+    ).rejects.toThrow('already a managed source')
+    expect(await storage.listManagedPlaylists()).toEqual([saved])
+  })
+
   it('creates a named destination, preserves order and duplicate occurrences, skips unsupported items, and avoids no-op writes', async () => {
     const relationship = await create([
       b,

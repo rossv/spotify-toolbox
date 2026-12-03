@@ -74,6 +74,11 @@ export function Sync({
   const [sources, setSources] = useState<Playlist[]>([])
   const [sourceId, setSourceId] = useState('')
   const [name, setName] = useState('')
+  const [destinationMode, setDestinationMode] = useState<'new' | 'existing'>(
+    'new',
+  )
+  const [destinationId, setDestinationId] = useState('')
+  const [setupMessage, setSetupMessage] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [exclusions, setExclusions] = useState<Exclusion[]>([])
   const [substitutions, setSubstitutions] = useState<Substitution[]>([])
@@ -121,6 +126,10 @@ export function Sync({
       ) {
         setSourceId(LIKED_SONGS_ID)
         setName(draft.name.slice(0, 100))
+        if ('destinationMode' in draft && draft.destinationMode === 'existing')
+          setDestinationMode('existing')
+        if ('destinationId' in draft && typeof draft.destinationId === 'string')
+          setDestinationId(draft.destinationId)
       }
     } catch {
       /* Ignore invalid or outdated drafts. */
@@ -131,7 +140,7 @@ export function Sync({
     if (accountId && sourceId === LIKED_SONGS_ID) {
       sessionStorage.setItem(
         `spotify-toolbox:sync-draft:${accountId}`,
-        JSON.stringify({ name }),
+        JSON.stringify({ name, destinationMode, destinationId }),
       )
     }
     onConnect()
@@ -203,6 +212,29 @@ export function Sync({
 
   const selected = relationships.find((item) => item.id === selectedId)
   const result = selectedId ? results[selectedId] : undefined
+  const eligibleDestinations = sources.filter(
+    (playlist) =>
+      playlist.id !== sourceId &&
+      !pendingIds.has(playlist.id) &&
+      !relationships.some(
+        (relationship) =>
+          relationship.sourceId === playlist.id ||
+          relationship.destinationId === playlist.id,
+      ),
+  )
+  const selectedDestinationId = eligibleDestinations.some(
+    (item) => item.id === destinationId,
+  )
+    ? destinationId
+    : ''
+  const setupDisabled =
+    busy || !sourceId || (sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
+  const destinationNameCounts = new Map<string, number>()
+  for (const item of eligibleDestinations)
+    destinationNameCounts.set(
+      item.name,
+      (destinationNameCounts.get(item.name) ?? 0) + 1,
+    )
 
   async function action(
     fn: (signal: AbortSignal) => Promise<void>,
@@ -293,6 +325,25 @@ export function Sync({
     })
   }
 
+  async function linkExisting() {
+    if (!service || setupDisabled || !selectedDestinationId) return
+    await action(async (signal) => {
+      setProgress('Checking source and destination ownership…')
+      const relationship = await service.linkExisting(
+        sourceId,
+        destinationId,
+        signal,
+      )
+      await load()
+      setSelectedId(relationship.id)
+      setSourceId('')
+      setDestinationId('')
+      setSetupMessage(
+        'Playlist linked. Select Refresh on this copy when you are ready to review and sync it.',
+      )
+    })
+  }
+
   if (!spotify || !accountId)
     return (
       <section className="stack">
@@ -313,8 +364,8 @@ export function Sync({
         <p className="eyebrow">Your tools / Clean Playlist Sync</p>
         <h1>Clean Playlist Sync</h1>
         <p>
-          Create a private copy of Liked Songs or one of your playlists. Each
-          manual refresh updates the copy.
+          Create or link a clean copy of Liked Songs or one of your playlists.
+          Each manual refresh updates the copy.
         </p>
       </div>
       {error && (
@@ -343,7 +394,7 @@ export function Sync({
       )}
       <div className="panel stack">
         <div>
-          <h2>Create a clean copy</h2>
+          <h2>Set up a clean copy</h2>
           <p className="muted">
             Explicit tracks are excluded by default. Spotify’s metadata cannot
             guarantee that audio is profanity-free.
@@ -353,7 +404,11 @@ export function Sync({
           Source
           <select
             value={sourceId}
-            onChange={(event) => setSourceId(event.target.value)}
+            onChange={(event) => {
+              setSourceId(event.target.value)
+              setDestinationId('')
+              setSetupMessage('')
+            }}
             disabled={busy}
           >
             <option value="">Choose a source</option>
@@ -381,33 +436,94 @@ export function Sync({
           </div>
         )}
         <label className="form-field">
-          Destination name <span className="muted">(optional)</span>
-          <input
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            placeholder={
-              sourceId === LIKED_SONGS_ID
-                ? 'Liked Songs (Clean)'
-                : sources.find((source) => source.id === sourceId)
-                  ? `${sources.find((source) => source.id === sourceId)?.name} (Clean)`
-                  : 'Source name (Clean)'
-            }
+          Destination setup
+          <select
+            value={destinationMode}
             disabled={busy}
-          />
-        </label>
-        <div>
-          <button
-            className="button button--primary"
-            disabled={
-              busy ||
-              !sourceId ||
-              (sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
-            }
-            onClick={() => void create()}
+            onChange={(event) => {
+              setDestinationMode(event.target.value as 'new' | 'existing')
+              setDestinationId('')
+              setSetupMessage('')
+            }}
           >
-            Create and refresh
-          </button>
-        </div>
+            <option value="new">Create a new playlist</option>
+            <option value="existing">Use an existing playlist</option>
+          </select>
+        </label>
+        {destinationMode === 'new' ? (
+          <>
+            <label className="form-field">
+              Destination name <span className="muted">(optional)</span>
+              <input
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                placeholder={
+                  sourceId === LIKED_SONGS_ID
+                    ? 'Liked Songs (Clean)'
+                    : sources.find((source) => source.id === sourceId)
+                      ? `${sources.find((source) => source.id === sourceId)?.name} (Clean)`
+                      : 'Source name (Clean)'
+                }
+                disabled={busy}
+              />
+            </label>
+            <div>
+              <button
+                className="button button--primary"
+                disabled={setupDisabled}
+                onClick={() => void create()}
+              >
+                Create and refresh
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="muted">
+              Linking keeps the playlist’s current tracks. To bring over your
+              exclusions and clean alternatives, restore a backup from your
+              other computer in Settings.
+            </p>
+            <label className="form-field">
+              Existing destination playlist
+              <select
+                value={selectedDestinationId}
+                disabled={busy || !sourceId || !eligibleDestinations.length}
+                onChange={(event) => setDestinationId(event.target.value)}
+              >
+                <option value="">Choose a destination</option>
+                {eligibleDestinations.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                    {(destinationNameCounts.get(item.name) ?? 0) > 1
+                      ? ` · ${item.id}`
+                      : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {sourceId && !eligibleDestinations.length && (
+              <p className="muted">
+                No eligible owned destination playlists are available. Choose a
+                different source or create a new playlist.
+              </p>
+            )}
+            <div>
+              <button
+                className="button button--primary"
+                disabled={setupDisabled || !selectedDestinationId}
+                onClick={() => void linkExisting()}
+              >
+                Link existing playlist
+              </button>
+            </div>
+          </>
+        )}
+        {setupMessage && (
+          <p className="status" role="status">
+            {setupMessage}
+          </p>
+        )}
       </div>
       <div className="panel stack">
         <div className="page-heading">
@@ -416,7 +532,7 @@ export function Sync({
         </div>
         {relationships.length === 0 ? (
           <p className="muted">
-            No managed playlists yet. Create a copy above to get started.
+            No managed playlists yet. Create or link a clean copy above.
           </p>
         ) : (
           <>
