@@ -6,6 +6,7 @@ export const syncStageLabels = {
   preflight: 'Checking source and destination before writing',
   writing: 'Writing destination batch',
   reconciling: 'Checking an uncertain write',
+  'verifying-batch': 'Verifying the previous destination batch',
   'verifying-destination': 'Verifying destination order',
   'verifying-source': 'Checking for source changes after writing',
   saving: 'Saving verified sync state',

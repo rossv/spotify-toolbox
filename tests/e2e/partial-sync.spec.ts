@@ -21,7 +21,10 @@ const tracks = Array.from({ length: 103 }, (_, index) => {
 async function mockPartialSync(
   page: Page,
   interruption:
-    'server-error' | 'rate-limit' | 'previous-snapshot' = 'server-error',
+    | 'server-error'
+    | 'rate-limit'
+    | 'previous-snapshot'
+    | 'persistent-snapshot-mismatch' = 'server-error',
 ) {
   const source = {
     id: 'source',
@@ -36,6 +39,10 @@ async function mockPartialSync(
     snapshot_id: 'd1',
   }
   const playlists = [source]
+  const sourceTracks =
+    interruption === 'persistent-snapshot-mismatch'
+      ? Array.from({ length: 1180 }, (_, index) => tracks[index % 100])
+      : tracks
   const destinationItems: typeof tracks = []
   const writes: { id: string; uris: string[] }[] = []
   let denyPlaylistList = false
@@ -130,12 +137,17 @@ async function mockPartialSync(
           ...uris.map((uri) => tracks.find((track) => track.uri === uri)!),
         )
         destination.snapshot_id = `d${writes.length + 1}`
-        return json({ snapshot_id: destination.snapshot_id })
+        return json({
+          snapshot_id:
+            interruption === 'persistent-snapshot-mismatch'
+              ? `ack-${writes.length}`
+              : destination.snapshot_id,
+        })
       }
       // One unsupported source occurrence is also reported; 102 remain after filtering.
       const items =
         id === 'source'
-          ? [...tracks.map((item) => ({ item })), { item: null }]
+          ? [...sourceTracks.map((item) => ({ item })), { item: null }]
           : destinationItems.map((item) => ({ item }))
       const offset = Number(url.searchParams.get('offset') ?? 0)
       const batch = items.slice(offset, offset + 50)
@@ -149,6 +161,7 @@ async function mockPartialSync(
   })
   return {
     writes,
+    sourceTracks,
     destinationItems,
     blockSourcePicker: () => {
       denyPlaylistList = true
@@ -156,11 +169,15 @@ async function mockPartialSync(
   }
 }
 
-for (const interruption of ['rate-limit', 'previous-snapshot'] as const) {
+for (const interruption of [
+  'rate-limit',
+  'previous-snapshot',
+  'persistent-snapshot-mismatch',
+] as const) {
   test(`finishes a multi-batch clean copy after ${interruption} at the 100-track boundary`, async ({
     page,
   }) => {
-    const { writes, destinationItems } = await mockPartialSync(
+    const { writes, destinationItems, sourceTracks } = await mockPartialSync(
       page,
       interruption,
     )
@@ -171,16 +188,21 @@ for (const interruption of ['rate-limit', 'previous-snapshot'] as const) {
     await page.getByRole('button', { name: 'Create and refresh' }).click()
     await expect(
       page.getByText('Destination synced and verified.'),
-    ).toBeVisible()
+    ).toBeVisible({ timeout: 25_000 })
     if (interruption === 'rate-limit') {
       await expect(
         page.getByText(/Spotify returned HTTP 429 on 1 write request/),
       ).toBeVisible()
     }
-    expect(writes.map(({ uris }) => uris.length)).toEqual(
-      interruption === 'rate-limit' ? [100, 2, 2] : [100, 2],
-    )
-    expect(destinationItems).toEqual(tracks.filter((track) => !track.explicit))
+    const expected = sourceTracks.filter((track) => !track.explicit)
+    if (interruption === 'rate-limit') {
+      expect(writes.map(({ uris }) => uris.length)).toEqual([100, 2, 2])
+    } else {
+      expect(writes.flatMap(({ uris }) => uris)).toEqual(
+        expected.map(({ uri }) => uri),
+      )
+    }
+    expect(destinationItems).toEqual(expected)
   })
 }
 
@@ -234,6 +256,19 @@ test('inspects a partial sync after reload and resumes the same playlist on Refr
     diagnostics.getByText('Checking an uncertain write'),
   ).toBeVisible()
   await expect(diagnostics.getByText(/HTTP 503/)).toBeVisible()
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    })
+  })
+  await diagnostics.getByRole('button', { name: 'Copy run summary' }).click()
+  const summary = diagnostics.getByRole('textbox', { name: 'Run summary' })
+  await expect(summary).toHaveValue(/Status: partial/)
+  await expect(summary).toHaveValue(/HTTP 503/)
+  await expect(summary).not.toHaveValue(
+    /spotify:track:|Test artist|Long source/,
+  )
   await expect(page.getByRole('progressbar')).toHaveCount(0)
   const row = page.getByRole('row').filter({ hasText: 'Long source (Clean)' })
   await expect(row.getByRole('cell').nth(0)).toContainText('100 tracks')

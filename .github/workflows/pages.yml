@@ -23,6 +23,7 @@ jobs:
       - run: npm test
       - run: npm run build
         env:
+          VITE_BUILD_ID: ${{ github.sha }}
           VITE_SPOTIFY_CLIENT_ID: ${{ vars.VITE_SPOTIFY_CLIENT_ID }}
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e

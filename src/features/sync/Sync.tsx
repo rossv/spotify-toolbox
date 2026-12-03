@@ -906,6 +906,8 @@ export function Sync({
             <RunDiagnostics
               key={`${selected.id}:${result.report.stage}:${result.report.rows.length}:${result.report.batches.attempted}`}
               report={result.report}
+              status={result.status}
+              reviewReason={result.review?.reason}
             />
           )}
           {result?.review && (

@@ -27,4 +27,6 @@ The account’s most recent 250 activity entries are retained locally. Backups c
 
 ## Verification
 
+After an acknowledged write, Clean Sync uses the returned snapshot to check the next batch boundary. If Spotify reports a different version on read, the sync reads the entire destination under a stable snapshot and checks every expected occurrence in order. Only a match allows the next batch to proceed. Final verification saves the snapshot from the verified playlist read. A mismatch never triggers an automatic replay of an acknowledged batch.
+
 Unit and integration suites cover PKCE, transport, pagination, parsing and ranking, import batches, uncertain writes, relationship safeguards, removal inference, substitutions, persistence and backup. Browser tests run against the built Pages path on mobile and desktop. Mock authentication and playlist tests can run in CI without a Spotify identity. The [API notes](API.md) distinguish documented endpoints from real-account verification.

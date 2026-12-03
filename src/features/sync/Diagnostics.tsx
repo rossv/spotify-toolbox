@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react'
 import Papa from 'papaparse'
-import type { SyncRunReport, SyncReportRow } from './report'
+import type { SyncRunReport, SyncReportRow, SyncReportCause } from './report'
+import type { ReviewReason, SyncResult } from './index'
+import { BUILD_ID } from '../../lib/buildInfo'
 import { syncStageLabels, syncDispositionLabels } from './report'
 import type { SyncInspection } from './inspection'
 
@@ -56,7 +58,60 @@ function downloadRows(rows: SyncReportRow[]) {
   )
 }
 
-export function RunDiagnostics({ report }: { report: SyncRunReport }) {
+function summarizeCause(label: string, cause: SyncReportCause): string {
+  const details = [cause.message]
+  if (cause.status !== undefined) details.push(`HTTP ${cause.status}`)
+  if (cause.reason) details.push(cause.reason.replaceAll('_', ' '))
+  if (cause.retryAfterSeconds !== undefined)
+    details.push(`Retry-After: ${cause.retryAfterSeconds} seconds`)
+  return `${label}: ${details.join(' · ')}`
+}
+
+export function formatRunSummary(
+  report: SyncRunReport,
+  status: SyncResult['status'],
+  reviewReason?: ReviewReason,
+): string {
+  const observed = report.destination
+    ? `${report.destination.count} (${report.destination.freshness}, ${report.destination.verified ? 'verified' : 'not verified'}${report.destination.mayBeStale ? ', may be stale' : ''})`
+    : 'unknown'
+  const lines = [
+    `Spotify Toolbox build: ${BUILD_ID}`,
+    `Status: ${status}`,
+    `Stage: ${syncStageLabels[report.stage]}`,
+    `Source items: ${report.sourceTotal ?? 'unknown'}`,
+    `Planned output: ${report.expectedCount ?? 'unknown'}`,
+    `Destination observed: ${observed}`,
+    `Batches: ${report.batches.attempted} attempted, ${report.batches.acknowledged} acknowledged, ${report.batches.reconciled} reconciled, ${report.batches.total ?? 'unknown'} planned`,
+  ]
+  if (reviewReason) lines.push(`Review reason: ${reviewReason}`)
+  if (report.batches.current !== undefined)
+    lines.push(`Current batch: ${report.batches.current}`)
+  if (report.batches.rateLimitResponses !== undefined)
+    lines.push(
+      `Write rate-limit responses: ${report.batches.rateLimitResponses}`,
+    )
+  if (report.issue) {
+    lines.push(summarizeCause('Error', report.issue))
+    if (report.issue.reconciliation)
+      lines.push(summarizeCause('Follow-up check', report.issue.reconciliation))
+  }
+  return lines.join('\n')
+}
+
+export function RunDiagnostics({
+  report,
+  status,
+  reviewReason,
+}: {
+  report: SyncRunReport
+  status: SyncResult['status']
+  reviewReason?: ReviewReason
+}) {
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'blocked'>(
+    'idle',
+  )
+  const summary = formatRunSummary(report, status, reviewReason)
   const [filter, setFilter] = useState('all')
   const [page, setPage] = useState(0)
   const options = useMemo(
@@ -83,6 +138,40 @@ export function RunDiagnostics({ report }: { report: SyncRunReport }) {
   return (
     <section className="stack" aria-label="Sync run diagnostics">
       <h3>Run details</h3>
+      <div>
+        <button
+          className="button button--secondary"
+          onClick={() =>
+            void (async () => {
+              try {
+                await navigator.clipboard.writeText(summary)
+                setCopyState('copied')
+              } catch {
+                setCopyState('blocked')
+              }
+            })()
+          }
+        >
+          Copy run summary
+        </button>
+      </div>
+      {copyState === 'copied' && <p role="status">Run summary copied.</p>}
+      {copyState === 'blocked' && (
+        <div className="stack">
+          <p role="status">
+            Clipboard access was blocked. Select and copy the summary below.
+          </p>
+          <label className="form-field">
+            Run summary
+            <textarea
+              readOnly
+              value={summary}
+              rows={10}
+              onFocus={(event) => event.currentTarget.select()}
+            />
+          </label>
+        </div>
+      )}
       <p>
         Stage: <strong>{syncStageLabels[report.stage]}</strong>
       </p>

@@ -66,6 +66,21 @@ function pageProgress(onProgress: SyncProgress | undefined, message: string) {
     onProgress(message, completed, total)
 }
 
+function waitForPlaylistVisibility(signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', cancel)
+      resolve()
+    }, 500)
+    function cancel() {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
+  })
+}
+
 const batchLimit = PLAYLIST_WRITE_LIMIT
 const unavailableItem = 'missing:playlist-item'
 const itemUris = (playlist: PlaylistRead) =>
@@ -868,8 +883,10 @@ export class SyncService {
     }
 
     let snapshot = destination.playlist.snapshotId
-    let lastCheckedSnapshot = snapshot
-    const check = async (libraryMessage?: string) => {
+    let acknowledged:
+      { token: string; before: string[]; after: string[] } | undefined
+
+    const checkSource = async (libraryMessage?: string) => {
       signal?.throwIfAborted()
       if (!librarySource || libraryMessage)
         await this.verifySource(
@@ -880,32 +897,88 @@ export class SyncService {
             ? pageProgress(onProgress, libraryMessage)
             : undefined,
         )
-      let currentDestination = await this.api.playlist(destinationId, signal)
-      requireOwner(currentDestination, destinationId, account)
-      // A metadata read just after a write can still return the pre-write version.
-      // Only continue if Spotify subsequently returns the exact acknowledged version.
-      if (
-        snapshot !== lastCheckedSnapshot &&
-        currentDestination.snapshotId === lastCheckedSnapshot
-      ) {
-        onProgress?.('Waiting for Spotify to confirm the destination version')
-        await new Promise((resolve) => setTimeout(resolve, 500))
-        signal?.throwIfAborted()
-        currentDestination = await this.api.playlist(destinationId, signal)
-        requireOwner(currentDestination, destinationId, account)
+    }
+
+    const requireDestinationSnapshot = (current: Playlist) => {
+      requireOwner(current, destinationId, account)
+      if (current.snapshotId === snapshot) return
+      if (report.destination) {
+        report.destination.verified = false
+        report.destination.mayBeStale = true
       }
-      if (currentDestination.snapshotId !== snapshot) {
-        if (report.destination) {
-          report.destination.verified = false
-          report.destination.mayBeStale = true
+      throw new SyncError(
+        'The destination changed during refresh. Refresh again to inspect its latest contents.',
+      )
+    }
+
+    const check = async (libraryMessage?: string) => {
+      await checkSource(libraryMessage)
+      requireDestinationSnapshot(await this.api.playlist(destinationId, signal))
+    }
+
+    const verifyOrdered = async (
+      expected: string[],
+      freshness: 'reconciliation' | 'final',
+      previous?: string[],
+    ) => {
+      const message =
+        freshness === 'final'
+          ? 'Verifying destination track order'
+          : 'Checking the previous destination batch'
+      for (let attempt = 0; ; attempt++) {
+        let observed: PlaylistRead | undefined
+        try {
+          observed = await this.api.readPlaylist(
+            destinationId,
+            signal,
+            pageProgress(onProgress, message),
+          )
+        } catch (error) {
+          if (
+            attempt > 0 ||
+            !previous ||
+            !(error instanceof SpotifyError) ||
+            error.status !== 409
+          )
+            throw error
         }
-        throw new SyncError(
-          currentDestination.snapshotId === lastCheckedSnapshot
-            ? 'Spotify still reports the destination version from before the last batch. Inspect the destination before refreshing again.'
-            : 'The destination changed during refresh. Refresh again to inspect its latest contents.',
-        )
+        if (observed) {
+          requireOwner(observed.playlist, destinationId, account)
+          const uris = itemUris(observed)
+          report.destination = {
+            count: uris.length,
+            freshness,
+            verified: false,
+          }
+          if (sameSequence(uris, expected)) return observed.playlist.snapshotId
+          if (attempt > 0 || !previous || !sameSequence(uris, previous)) {
+            throw new SyncError(
+              `Spotify returned ${uris.length} destination items while verifying ${expected.length} expected items in order. Refresh again to review the unfinished sync.`,
+            )
+          }
+        }
+        onProgress?.('Waiting for Spotify to show the previous batch')
+        await waitForPlaylistVisibility(signal)
       }
-      lastCheckedSnapshot = snapshot
+    }
+
+    const checkBeforeNextBatch = async () => {
+      if (!acknowledged) {
+        await check()
+        return
+      }
+      report.stage = 'verifying-batch'
+      await checkSource()
+      const current = await this.api.playlist(destinationId, signal)
+      requireOwner(current, destinationId, account)
+      // A write response can carry a different snapshot token from playlist reads.
+      // Use a stable ordered read if metadata does not confirm a new version.
+      const { token, before: previous, after: expected } = acknowledged
+      snapshot =
+        current.snapshotId === token && token !== snapshot
+          ? current.snapshotId
+          : await verifyOrdered(expected, 'reconciliation', previous)
+      acknowledged = undefined
     }
     // The saved-tracks API has no snapshot endpoint. Re-read the library at the
     // write boundary and after verification, and keep destination checks per batch.
@@ -934,6 +1007,7 @@ export class SyncService {
     let actual = before
     if (!unchanged) {
       const mutate = async (kind: 'replace' | 'append', batch: string[]) => {
+        await checkBeforeNextBatch()
         report.stage = 'writing'
         report.batches.current =
           report.batches.acknowledged + report.batches.reconciled + 1
@@ -944,7 +1018,6 @@ export class SyncService {
           kind === 'append' ? actual.length : 0,
           desired.length,
         )
-        await check()
         const expected = kind === 'append' ? [...actual, ...batch] : batch
         await this.storage.putOperation({
           destinationId,
@@ -963,7 +1036,8 @@ export class SyncService {
           const mayBeStaleBeforeAttempt = report.destination?.mayBeStale
           if (report.destination) report.destination.mayBeStale = true
           try {
-            snapshot = await this.api[kind](destinationId, batch, signal)
+            const token = await this.api[kind](destinationId, batch, signal)
+            acknowledged = { token, before: actual, after: expected }
             report.batches.acknowledged++
             break
           } catch (error) {
@@ -1067,26 +1141,9 @@ export class SyncService {
       }
       delete report.batches.current
       report.stage = 'verifying-destination'
-      const verified = await this.api.readPlaylist(
-        destinationId,
-        signal,
-        pageProgress(onProgress, 'Verifying destination track order'),
-      )
-      requireOwner(verified.playlist, destinationId, account)
-      report.destination = {
-        count: verified.items.length,
-        freshness: 'final',
-        verified: false,
-      }
-      if (
-        verified.playlist.snapshotId !== snapshot ||
-        !sameSequence(itemUris(verified), desired)
-      ) {
-        throw new SyncError(
-          'The destination does not match the expected track order. Refresh again to review the unfinished sync.',
-        )
-      }
-      report.destination.verified = true
+      snapshot = await verifyOrdered(desired, 'final', acknowledged?.before)
+      acknowledged = undefined
+      if (report.destination) report.destination.verified = true
       report.stage = 'verifying-source'
       if (!librarySource)
         onProgress?.('Checking for source or destination changes')

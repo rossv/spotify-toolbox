@@ -1091,6 +1091,97 @@ describe('clean playlist sync', () => {
     expect(mock.destination()).toEqual([a.uri])
   })
 
+  it('continues through different write and read snapshot tokens and commits the read token', async () => {
+    const songs = Array.from({ length: 205 }, (_, index) => track(index + 1))
+    await create(songs)
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementation(async (id, uris) => {
+      const snapshot = await append(id, uris)
+      return 'write-token-' + snapshot
+    })
+    const progress = vi.fn<SyncProgress>()
+
+    expect(await service.refresh(destinationId, { onProgress: progress })).toMatchObject({
+      status: 'success',
+      report: { destination: { count: 205, freshness: 'final', verified: true } },
+    })
+    expect(mock.api.append.mock.calls.map(([, batch]) => batch.length)).toEqual([100, 100, 5])
+    expect(progress).toHaveBeenCalledWith('Checking the previous destination batch')
+    expect(mock.destination()).toEqual(songs.map(({ uri }) => uri))
+    expect((await storage.getSyncState(destinationId))?.destinationSnapshot)
+      .toBe(mock.read(destinationId).playlist.snapshotId)
+  })
+
+  it('rereads the previous destination once when the acknowledged batch is still becoming visible', async () => {
+    const songs = Array.from({ length: 101 }, (_, index) => track(index + 1))
+    await create(songs)
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementationOnce(async (id, uris) => {
+      const previous = mock.read(id)
+      const newToken = await append(id, uris)
+      mock.api.readPlaylist.mockResolvedValueOnce(previous)
+      return 'write-token-' + newToken
+    })
+
+    expect((await refresh()).status).toBe('success')
+    expect(mock.api.append.mock.calls.map(([, batch]) => batch.length)).toEqual([100, 1])
+  })
+
+  it('rereads a drifting final read once without resending an acknowledged write', async () => {
+    await create([a, b])
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementationOnce(async (id, uris) => {
+      const newToken = await append(id, uris)
+      mock.api.readPlaylist.mockRejectedValueOnce(new SpotifyError('Changed while reading', 409))
+      return 'write-token-' + newToken
+    })
+
+    expect((await refresh()).status).toBe('success')
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(mock.destination()).toEqual([a.uri, b.uri])
+  })
+
+  it('cancels a visibility wait without resending the acknowledged write', async () => {
+    await create([a, b])
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementationOnce(async (id, uris) => {
+      const previous = mock.read(id)
+      const ack = await append(id, uris)
+      mock.api.readPlaylist.mockResolvedValueOnce(previous)
+      return ack
+    })
+    const controller = new AbortController()
+
+    expect(await service.refresh(destinationId, {
+      signal: controller.signal,
+      onProgress(message) {
+        if (message === 'Waiting for Spotify to show the previous batch')
+          setTimeout(() => controller.abort(), 0)
+      },
+    })).toMatchObject({ status: 'cancelled', report: { stage: 'verifying-destination' } })
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+  })
+
+  it('stops before the next batch when a stable read shows a genuine reordered destination', async () => {
+    const songs = Array.from({ length: 101 }, (_, index) => track(index + 1))
+    await create(songs)
+    const append = mock.api.append.getMockImplementation()!
+    mock.api.append.mockImplementationOnce(async (id, uris) => {
+      const ack = await append(id, uris)
+      mock.write(id, songs.slice(0, 100).reverse())
+      return ack
+    })
+
+    expect(await refresh()).toMatchObject({
+      status: 'partial',
+      message: expect.stringContaining('100 destination items'),
+      report: { stage: 'verifying-batch', destination: { count: 100, verified: false } },
+    })
+    expect(mock.api.append).toHaveBeenCalledTimes(1)
+    expect(await storage.getOperation(destinationId)).toBeDefined()
+  })
+
   it('keeps the last verified baseline if the destination changes before final verification', async () => {
     await create([a])
     await refresh()
