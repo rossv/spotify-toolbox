@@ -551,6 +551,44 @@ describe('clean playlist sync', () => {
     expect(await storage.listExclusions(destinationId)).toEqual([])
   })
 
+  it('resumes a 1,180-track refresh from the recorded 200-track destination', async () => {
+    const songs = Array.from({ length: 1180 }, (_, index) => track(index + 1))
+    const desired = songs.map(({ uri }) => uri)
+    mock.write(LIKED_SONGS_ID, songs)
+    await service.create(LIKED_SONGS_ID)
+    mock.write(destinationId, songs.slice(0, 200))
+    await storage.putOperation({
+      kind: 'sync',
+      relationshipId: destinationId,
+      destinationId,
+      before: desired.slice(0, 100),
+      after: desired.slice(0, 200),
+      desired,
+    })
+
+    expect(await refresh()).toMatchObject({
+      status: 'success',
+      counts: { added: 980, removed: 0, inferred: 0 },
+      report: {
+        sourceTotal: 1180,
+        expectedCount: 1180,
+        batches: { total: 10, attempted: 10, acknowledged: 10 },
+        destination: { count: 1180, freshness: 'final', verified: true },
+      },
+    })
+    const writes = mock.api.append.mock.calls
+    expect(writes.every(([id]) => id === destinationId)).toBe(true)
+    expect(writes.map(([, batch]) => batch.length)).toEqual([
+      100, 100, 100, 100, 100, 100, 100, 100, 100, 80,
+    ])
+    expect(writes.flatMap(([, batch]) => batch)).toEqual(desired.slice(200))
+    expect(mock.api.replace).not.toHaveBeenCalled()
+    expect(mock.destination()).toEqual(desired)
+    expect(await storage.getOperation(destinationId)).toBeUndefined()
+    const verified = await storage.getSyncState(destinationId)
+    expect(verified?.mappings.map(({ uri }) => uri)).toEqual(desired)
+  })
+
   it('does not blindly retry an unapplied batch and resumes without duplicating verified tracks', async () => {
     const songs = Array.from({ length: 135 }, (_, index) => track(index + 1))
     await create(songs)

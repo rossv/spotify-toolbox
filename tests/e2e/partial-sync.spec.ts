@@ -103,7 +103,7 @@ async function mockPartialSync(page: Page) {
         destinationItems.push(
           ...uris.map((uri) => tracks.find((track) => track.uri === uri)!),
         )
-        destination.snapshot_id = 'd2'
+        destination.snapshot_id = `d${writes.length + 1}`
         return json({ snapshot_id: destination.snapshot_id })
       }
       // One unsupported source occurrence is also reported; 102 remain after filtering.
@@ -130,7 +130,7 @@ async function mockPartialSync(page: Page) {
   }
 }
 
-test('inspects a partial two-batch sync after reload without writing', async ({
+test('inspects a partial sync after reload and resumes the same playlist on Refresh', async ({
   page,
 }) => {
   const { writes, destinationItems, blockSourcePicker } =
@@ -194,6 +194,9 @@ test('inspects a partial two-batch sync after reload without writing', async ({
     inspection.getByText(/Full planned destination: 102 items/),
   ).toBeVisible()
   await expect(
+    inspection.getByText(/100 of 102 planned tracks were present in order/),
+  ).toBeVisible()
+  await expect(
     inspection.getByRole('heading', {
       name: 'Missing from live destination: 2 occurrence(s)',
     }),
@@ -218,4 +221,10 @@ test('inspects a partial two-batch sync after reload without writing', async ({
   expect(csv).toContain(tracks[102].uri)
   expect(writes).toHaveLength(2)
   expect(destinationItems).toHaveLength(100)
+
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(page.getByText('Destination synced and verified.')).toBeVisible()
+  expect(writes).toHaveLength(3)
+  expect(writes[2].uris).toEqual([tracks[100].uri, tracks[102].uri])
+  expect(destinationItems).toEqual(tracks.filter((track) => !track.explicit))
 })

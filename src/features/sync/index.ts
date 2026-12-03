@@ -787,10 +787,14 @@ export class SyncService {
 
     let actual = before
     if (!unchanged) {
-      onProgress?.('Updating destination playlist')
       const mutate = async (kind: 'replace' | 'append', batch: string[]) => {
         report.stage = 'writing'
         report.batches.current = report.batches.attempted + 1
+        onProgress?.(
+          kind === 'append'
+            ? `Adding tracks ${actual.length + 1}–${actual.length + batch.length} of ${desired.length} to the clean copy`
+            : `Updating the clean copy with ${batch.length} of ${desired.length} planned tracks`,
+        )
         await check()
         const expected = kind === 'append' ? [...actual, ...batch] : batch
         await this.storage.putOperation({

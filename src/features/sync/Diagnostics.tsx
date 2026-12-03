@@ -356,6 +356,13 @@ export function InspectionDetails({
   inspection: SyncInspection
 }) {
   const { pending, live, readError, activity } = inspection
+  const planned = pending?.desired
+  const canResume =
+    pending?.relationshipId === inspection.relationship.id &&
+    planned && live &&
+    (live.matchesBefore || live.matchesAfter) &&
+    live.uris.length < planned.length &&
+    live.uris.every((uri, index) => uri === planned[index])
   return (
     <section className="stack" aria-label="Destination inspection">
       <h3>Destination inspection</h3>
@@ -407,6 +414,14 @@ export function InspectionDetails({
               : 'unavailable in this recovery record'}
             .
           </p>
+          {canResume && (
+            <p>
+              {live.uris.length} of {planned.length} planned tracks were present
+              in order at inspection time. Select <strong>Refresh</strong> on
+              this existing copy to recheck the source and destination and resume
+              if they still match.
+            </p>
+          )}
         </div>
       ) : (
         <p>No pending local write record.</p>

@@ -22,6 +22,8 @@ A personal playlist workspace built with React, TypeScript and Vite for [GitHub 
 
 Open **Clean playlist sync**, choose **Manage** for the existing clean copy, and select **Inspect destination**. Use the same browser and Spotify account that ran the sync. Inspection reads the current destination and compares it with the ordered target saved before the interrupted write. Missing, extra and out-of-order items can explain a discrepancy even when two counts match. An older run may have no recorded source count or filtering breakdown.
 
+If **After batch** matches and the live tracks are the start of the planned sequence, select **Refresh** beside the same clean copy. Refresh reads the source and destination again. If that sequence still matches, it keeps those tracks and appends the remainder in order.
+
 After a new refresh, the run report shows the source count, expected clean count, last observed destination count, and how far the writes progressed, when those values are known. Review the decisions for individual source occurrences or download the CSV before closing the tab. An explicit track filtered by your rules is an expected omission. A partial status means the sync has a write record and did not finish verification. Check the stage and error in **Activity** before refreshing the same relationship to reconcile it.
 
 ## Run locally
