@@ -160,6 +160,8 @@ describe('journaled importer', () => {
     })
     spotify = {
       me: vi.fn(async () => account),
+      likedSongsCount: async () => 0,
+      playlistCount: async () => 0,
       ownedPlaylists: vi.fn(),
       readLikedSongs: vi.fn(),
       playlist: vi.fn(async () => playlist()),

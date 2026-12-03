@@ -102,6 +102,61 @@ describe('Spotify API', () => {
     ])
   })
 
+  it('reads current and legacy owned playlist totals without guessing missing counts', async () => {
+    const { request, api } = harness()
+    request
+      .mockResolvedValueOnce(Response.json({ id: 'owner' }))
+      .mockResolvedValueOnce(
+        Response.json({
+          offset: 0,
+          total: 4,
+          next: null,
+          items: [
+            { ...playlist, items: { total: 0 }, tracks: { total: 10 } },
+            { ...playlist, id: 'legacy', tracks: { total: 55 } },
+            {
+              ...playlist,
+              id: 'fallback',
+              items: { total: -1 },
+              tracks: { total: 125 },
+            },
+            {
+              ...playlist,
+              id: 'unknown',
+              items: { total: '99' },
+              tracks: { total: 2.5 },
+            },
+          ],
+        }),
+      )
+    const owned = await api.ownedPlaylists()
+    expect(owned.map(({ total }) => total)).toEqual([0, 55, 125, undefined])
+  })
+
+  it('uses one lightweight page for each count and rejects an invalid total', async () => {
+    const { request, api } = harness()
+    request
+      .mockResolvedValueOnce(
+        Response.json({ total: 876, next: 'unused', items: [{ track }] }),
+      )
+      .mockResolvedValueOnce(Response.json({ total: 0 }))
+      .mockResolvedValueOnce(Response.json({ total: '4' }))
+    await expect(api.likedSongsCount()).resolves.toBe(876)
+    await expect(api.playlistCount('list')).resolves.toBe(0)
+    await expect(api.likedSongsCount()).rejects.toThrow('valid item count')
+    expect(request).toHaveBeenCalledTimes(3)
+    const likedUrl = new URL(String(request.mock.calls[0][0]))
+    expect(likedUrl.pathname).toBe('/v1/me/tracks')
+    expect(likedUrl.searchParams.get('limit')).toBe('1')
+    const playlistUrl = new URL(String(request.mock.calls[1][0]))
+    expect(playlistUrl.pathname).toBe('/v1/playlists/list/items')
+    expect(playlistUrl.searchParams.get('limit')).toBe('1')
+    expect(playlistUrl.searchParams.get('fields')).toBe('total')
+    expect(
+      request.mock.calls.every(([, options]) => options?.method === 'GET'),
+    ).toBe(true)
+  })
+
   it('rejects a changed snapshot and incomplete pagination', async () => {
     const { request, api } = harness()
     request

@@ -30,6 +30,7 @@ export interface Playlist {
   name: string
   ownerId: string
   snapshotId: string
+  total?: number
 }
 
 export interface PlaylistItem {
@@ -45,6 +46,8 @@ export interface PlaylistRead {
 export interface Spotify {
   me(signal?: AbortSignal): Promise<Account>
   ownedPlaylists(signal?: AbortSignal): Promise<Playlist[]>
+  likedSongsCount(signal?: AbortSignal): Promise<number>
+  playlistCount(id: string, signal?: AbortSignal): Promise<number>
   playlist(id: string, signal?: AbortSignal): Promise<Playlist>
   readPlaylist(id: string, signal?: AbortSignal): Promise<PlaylistRead>
   readLikedSongs(account: Account, signal?: AbortSignal): Promise<PlaylistRead>
@@ -79,13 +82,23 @@ function string(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+function validTotal(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined
+}
+
 function decodePlaylist(value: unknown): Playlist {
   const data = asObject(value)
   const id = string(data?.id)
   const ownerId = string(asObject(data?.owner)?.id)
   const snapshotId = string(data?.snapshot_id)
   if (!id || !ownerId || !snapshotId) throw invalidPayload()
+  const total =
+    validTotal(asObject(data?.items)?.total) ??
+    validTotal(asObject(data?.tracks)?.total)
   return {
+    ...(total === undefined ? {} : { total }),
     id,
     ownerId,
     snapshotId,
@@ -176,6 +189,28 @@ export class SpotifyService implements Spotify {
       (value): value is Playlist =>
         value !== null && value.ownerId === account.userId,
     )
+  }
+
+  likedSongsCount(signal?: AbortSignal): Promise<number> {
+    return this.count('/v1/me/tracks?limit=1', signal)
+  }
+
+  async playlistCount(id: string, signal?: AbortSignal): Promise<number> {
+    return this.count(
+      '/v1/playlists/' +
+        pathId(id) +
+        '/items?limit=1&fields=total&additional_types=episode',
+      signal,
+    )
+  }
+
+  private async count(path: string, signal?: AbortSignal): Promise<number> {
+    const response = await this.client.json(path, 'GET', undefined, signal)
+    const total = validTotal(asObject(response)?.total)
+    if (total === undefined) {
+      throw new SpotifyError('Spotify did not return a valid item count.')
+    }
+    return total
   }
 
   async playlist(id: string, signal?: AbortSignal): Promise<Playlist> {

@@ -25,7 +25,11 @@ type MockPlaylist = {
 
 async function mockSpotify(
   page: Page,
-  options: { denyUpgrade?: boolean; existingScope?: boolean } = {},
+  options: {
+    denyUpgrade?: boolean
+    existingScope?: boolean
+    omitPlaylistTotals?: boolean
+  } = {},
 ) {
   const playlists: MockPlaylist[] = [
     {
@@ -108,7 +112,12 @@ async function mockSpotify(
       return json({ id: 'user', display_name: 'Test listener' })
     if (path === '/v1/me/playlists' && method === 'GET')
       return json({
-        items: playlists,
+        items: playlists.map((playlist) => ({
+          ...playlist,
+          items: options.omitPlaylistTotals
+            ? undefined
+            : { total: playlist.items.length },
+        })),
         offset: 0,
         total: playlists.length,
         next: null,
@@ -143,6 +152,8 @@ async function mockSpotify(
       const playlist = playlists.find((item) => item.id === match[1])
       if (!playlist) return route.fulfill({ status: 404, json: {} })
       if (!match[2]) return json(playlist)
+      if (method === 'GET' && url.searchParams.get('fields') === 'total')
+        return json({ total: playlist.items.length })
       if (method === 'GET')
         return json({
           items: playlist.items.map((item) => ({ item })),
@@ -192,12 +203,63 @@ test('imports a reviewed track into an owned playlist', async ({ page }) => {
   ])
 })
 
+test('shows counts for selected playlists and Liked Songs when list totals are absent', async ({
+  page,
+}) => {
+  const { playlists, writes } = await mockSpotify(page, {
+    existingScope: true,
+    omitPlaylistTotals: true,
+  })
+  playlists[0].items = Array.from({ length: 1180 }, () => track)
+  playlists[1].items = Array.from({ length: 200 }, () => track)
+  const playlistReads: string[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (request.method() === 'GET' && url.pathname.endsWith('/items'))
+      playlistReads.push(url.pathname)
+  })
+  await page.goto('#/sync')
+  const source = page.getByRole('combobox', { name: 'Source', exact: true })
+  await source.selectOption('library:liked-songs')
+  await expect(source.locator('option:checked')).toHaveText(
+    /Liked Songs.*1 track\b/,
+  )
+  expect(playlistReads).toEqual([])
+  await source.selectOption('source')
+  await expect(source.locator('option:checked')).toHaveText(
+    /Road trip.*1,?180 tracks/,
+  )
+  await page
+    .getByRole('combobox', { name: 'Destination setup' })
+    .selectOption('existing')
+  const target = page.getByRole('combobox', {
+    name: 'Existing destination playlist',
+  })
+  await target.selectOption('importdest')
+  await expect(target.locator('option:checked')).toHaveText(
+    /Import destination.*200 tracks/,
+  )
+  expect(new Set(playlistReads)).toEqual(
+    new Set(['/v1/playlists/source/items', '/v1/playlists/importdest/items']),
+  )
+  expect(writes).toEqual([])
+})
+
 test('creates a clean copy and refreshes unchanged without writing', async ({
   page,
 }) => {
   const { writes, playlists } = await mockSpotify(page)
   await page.goto('#/sync')
-  await page.getByRole('combobox', { name: 'Source', exact: true }).selectOption('source')
+  const source = page.getByRole('combobox', { name: 'Source', exact: true })
+  await expect(source.locator('option[value="source"]')).toHaveText(
+    /Road trip.*1 track\b/,
+  )
+  await expect(source.locator('option[value="importdest"]')).toHaveText(
+    /Import destination.*0 tracks\b/,
+  )
+  await page
+    .getByRole('combobox', { name: 'Source', exact: true })
+    .selectOption('source')
   await page.getByRole('button', { name: 'Create and refresh' }).click()
   await expect(page.getByText('Destination synced and verified.')).toBeVisible()
   expect(playlists.find((item) => item.id === 'cleancopy')?.items).toEqual([
@@ -209,6 +271,11 @@ test('creates a clean copy and refreshes unchanged without writing', async ({
   await page.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(page.getByText('Destination is up to date.')).toBeVisible()
   expect(writes).toHaveLength(1)
+  const managedRow = page
+    .getByRole('row')
+    .filter({ hasText: 'Road trip (Clean)' })
+  await expect(managedRow.getByRole('cell').nth(0)).toContainText('1 track')
+  await expect(managedRow.getByRole('cell').nth(1)).toContainText('1 track')
   await page.getByLabel('Track link or ID').fill(trackId)
   await page.getByRole('button', { name: 'Add exclusion' }).click()
   await expect(page.getByRole('button', { name: 'Restore' })).toBeVisible()

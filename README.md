@@ -22,6 +22,8 @@ A personal playlist workspace built with React, TypeScript and Vite for [GitHub 
 
 Sign in to the same Spotify account and open **Clean Playlist Sync**. Select the original source, such as **Liked Songs**. Under **Destination setup**, choose **Use an existing playlist**, select your clean copy, and click **Link existing playlist**. The link is saved in this browser. Your Spotify playlist keeps its ID, URL and contents.
 
+The playlist selectors and managed playlist list show source and destination counts. The source total is before filtering. The destination total counts the entries already in the clean copy. Spotify counts each playlist entry, including repeated tracks and episodes.
+
 Select **Refresh** beside the linked playlist when ready. If a populated playlist differs from the planned clean copy, the first refresh pauses for review. Choosing **Continue with repair** can remove extra tracks and restore missing ones. To bring over custom exclusions and alternative selections, export a configuration backup from **Settings** on the original computer and restore it on the new one.
 
 ## Investigate a partial clean sync

@@ -74,6 +74,8 @@ function mockSpotify() {
   }
   const api = {
     me: vi.fn(async () => account),
+    likedSongsCount: async () => 0,
+    playlistCount: async () => 0,
     ownedPlaylists: vi.fn(async () =>
       [...playlists.values()].map(({ playlist }) => playlist),
     ),

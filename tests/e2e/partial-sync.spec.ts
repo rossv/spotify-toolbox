@@ -148,6 +148,9 @@ test('inspects a partial sync after reload and resumes the same playlist on Refr
     diagnostics.getByText('Checking an uncertain write'),
   ).toBeVisible()
   await expect(diagnostics.getByText(/HTTP 503/)).toBeVisible()
+  const row = page.getByRole('row').filter({ hasText: 'Long source (Clean)' })
+  await expect(row.getByRole('cell').nth(0)).toContainText('100 tracks')
+  await expect(row.getByRole('cell').nth(1)).toContainText('104 tracks')
   await expect(
     diagnostics.getByText(
       /Source items: 104 · Planned output: 102 · Destination observed: 100/,
@@ -224,6 +227,7 @@ test('inspects a partial sync after reload and resumes the same playlist on Refr
 
   await page.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(page.getByText('Destination synced and verified.')).toBeVisible()
+  await expect(row.getByRole('cell').nth(0)).toContainText('102 tracks')
   expect(writes).toHaveLength(3)
   expect(writes[2].uris).toEqual([tracks[100].uri, tracks[102].uri])
   expect(destinationItems).toEqual(tracks.filter((track) => !track.explicit))

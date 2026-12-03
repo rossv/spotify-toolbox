@@ -72,6 +72,10 @@ export function Sync({
   )
   const [relationships, setRelationships] = useState<ManagedPlaylist[]>([])
   const [sources, setSources] = useState<Playlist[]>([])
+  const [counts, setCounts] = useState<Record<string, number | null>>({})
+  const [listLoading, setListLoading] = useState(true)
+  const countEpoch = useRef(0)
+  const listEpoch = useRef(0)
   const [sourceId, setSourceId] = useState('')
   const [name, setName] = useState('')
   const [destinationMode, setDestinationMode] = useState<'new' | 'existing'>(
@@ -148,6 +152,9 @@ export function Sync({
 
   const load = useCallback(async () => {
     if (!storage || !spotify) return
+    const request = ++listEpoch.current
+    const startCountEpoch = countEpoch.current
+    setListLoading(true)
     const managed = await storage.listManagedPlaylists()
     setRelationships(managed)
     const hashId = relationshipFromHash()
@@ -160,6 +167,16 @@ export function Sync({
     )
     try {
       const playlists = await spotify.ownedPlaylists()
+      if (request !== listEpoch.current) return
+      if (startCountEpoch === countEpoch.current)
+        setCounts((previous) => {
+          const next = { ...previous }
+          for (const playlist of playlists) {
+            if (playlist.total !== undefined) next[playlist.id] = playlist.total
+            else delete next[playlist.id]
+          }
+          return next
+        })
       setSources(
         playlists.filter(
           (item) =>
@@ -169,10 +186,13 @@ export function Sync({
         ),
       )
     } catch (err) {
+      if (request !== listEpoch.current) return
       setSources([])
       setError(
         `Could not load source playlists: ${message(err)}. Saved relationships are still available for inspection.`,
       )
+    } finally {
+      if (request === listEpoch.current) setListLoading(false)
     }
   }, [storage, spotify])
 
@@ -229,6 +249,61 @@ export function Sync({
     : ''
   const setupDisabled =
     busy || !sourceId || (sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
+  useEffect(() => {
+    if (!spotify || !accountId || busy || listLoading) return
+    const ids = new Set(
+      [
+        sourceId,
+        selectedDestinationId,
+        selected?.sourceId,
+        selected?.destinationId,
+      ].filter((id): id is string => Boolean(id)),
+    )
+    if (hasLibraryReadScope) ids.add(LIKED_SONGS_ID)
+    const missing = [...ids].filter(
+      (id) => !(id in counts) && (id !== LIKED_SONGS_ID || hasLibraryReadScope),
+    )
+    if (!missing.length) return
+    const controller = new AbortController()
+    const started = countEpoch.current
+    void Promise.all(
+      missing.map(async (id) => {
+        try {
+          return [
+            id,
+            id === LIKED_SONGS_ID
+              ? await spotify.likedSongsCount(controller.signal)
+              : await spotify.playlistCount(id, controller.signal),
+          ] as const
+        } catch {
+          return [id, null] as const
+        }
+      }),
+    ).then((results) => {
+      if (!controller.signal.aborted && started === countEpoch.current)
+        setCounts((previous) => ({
+          ...previous,
+          ...Object.fromEntries(results),
+        }))
+    })
+    return () => controller.abort()
+  }, [
+    spotify,
+    accountId,
+    busy,
+    listLoading,
+    sourceId,
+    selectedDestinationId,
+    selected?.sourceId,
+    selected?.destinationId,
+    hasLibraryReadScope,
+    counts,
+  ])
+
+  const countLabel = (id: string) =>
+    typeof counts[id] === 'number'
+      ? `${counts[id].toLocaleString()} ${counts[id] === 1 ? 'track' : 'tracks'}`
+      : 'count unavailable'
   const destinationNameCounts = new Map<string, number>()
   for (const item of eligibleDestinations)
     destinationNameCounts.set(
@@ -264,6 +339,7 @@ export function Sync({
     signal?: AbortSignal,
   ) {
     if (!service) return
+    countEpoch.current++
     setInspections((previous) => {
       const next = { ...previous }
       delete next[id]
@@ -290,15 +366,35 @@ export function Sync({
       onProgress: setProgress,
     })
     setResults((previous) => ({ ...previous, [id]: next }))
+    const relationship =
+      relationships.find((item) => item.id === id) ??
+      (await storage?.getManagedPlaylist(id))
+    if (relationship)
+      setCounts((previous) => ({
+        ...previous,
+        ...(next.report?.sourceTotal !== undefined
+          ? { [relationship.sourceId]: next.report.sourceTotal }
+          : {}),
+        [relationship.destinationId]:
+          next.report?.destination && !next.report.destination.mayBeStale
+            ? next.report.destination.count
+            : null,
+      }))
     onResult?.(next)
     await loadDetails()
   }
   async function inspect(id: string, signal: AbortSignal) {
     if (!storage || !spotify) return
+    countEpoch.current++
     setSelectedId(id)
     setProgress('Reading destination and recovery record…')
     const details = await inspectSync(storage, id, { spotify, signal })
     setInspections((previous) => ({ ...previous, [id]: details }))
+    const observed = details.live?.uris.length ?? null
+    setCounts((previous) => ({
+      ...previous,
+      [details.relationship.destinationId]: observed,
+    }))
   }
   async function create() {
     if (
@@ -412,10 +508,15 @@ export function Sync({
             disabled={busy}
           >
             <option value="">Choose a source</option>
-            <option value={LIKED_SONGS_ID}>Liked Songs</option>
+            <option value={LIKED_SONGS_ID}>
+              Liked Songs ·{' '}
+              {hasLibraryReadScope
+                ? countLabel(LIKED_SONGS_ID)
+                : 'permission needed'}
+            </option>
             {sources.map((source) => (
               <option key={source.id} value={source.id}>
-                {source.name}
+                {source.name} · {countLabel(source.id)}
               </option>
             ))}
           </select>
@@ -497,7 +598,8 @@ export function Sync({
                     {item.name}
                     {(destinationNameCounts.get(item.name) ?? 0) > 1
                       ? ` · ${item.id}`
-                      : ''}
+                      : ''}{' '}
+                    · {countLabel(item.id)}
                   </option>
                 ))}
               </select>
@@ -528,7 +630,10 @@ export function Sync({
       <div className="panel stack">
         <div className="page-heading">
           <h2>Managed playlists</h2>
-          <p>Refresh one copy or update all copies in sequence.</p>
+          <p>
+            Source counts include every entry before filtering. Destination
+            counts show the entries in the clean copy.
+          </p>
         </div>
         {relationships.length === 0 ? (
           <p className="muted">
@@ -584,7 +689,10 @@ export function Sync({
                           rel="noreferrer"
                         >
                           {item.destinationName}
-                        </a>
+                        </a>{' '}
+                        <span className="muted">
+                          · {countLabel(item.destinationId)}
+                        </span>
                       </td>
                       <td>
                         <a
@@ -597,7 +705,14 @@ export function Sync({
                           rel="noreferrer"
                         >
                           {item.sourceName}
-                        </a>
+                        </a>{' '}
+                        <span className="muted">
+                          ·{' '}
+                          {item.sourceId === LIKED_SONGS_ID &&
+                          !hasLibraryReadScope
+                            ? 'permission needed'
+                            : countLabel(item.sourceId)}
+                        </span>
                       </td>
                       <td>
                         {item.sourceId === LIKED_SONGS_ID &&
