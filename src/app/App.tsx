@@ -95,6 +95,26 @@ export function App() {
   }, [])
   useEffect(() => {
     let active = true
+    let resumeSession = false
+    async function openSession() {
+      if (!active || !auth.hasSession()) return
+      if (!navigator.onLine) {
+        resumeSession = true
+        return
+      }
+      resumeSession = false
+      try {
+        const profile = await api.me()
+        if (active && auth.hasSession()) setAccount(profile)
+      } catch (error) {
+        if (!navigator.onLine) resumeSession = true
+        else if (active) setNotice(readable(error))
+      }
+    }
+    function reconnect() {
+      if (resumeSession) void openSession()
+    }
+    window.addEventListener('online', reconnect)
     async function start() {
       try {
         let returning = false
@@ -116,10 +136,7 @@ export function App() {
           )
             window.location.hash = '#' + next
         }
-        if (auth.hasSession()) {
-          const profile = await api.me()
-          if (active) setAccount(profile)
-        }
+        await openSession()
       } catch (error) {
         if (active) setNotice(readable(error))
       } finally {
@@ -129,6 +146,7 @@ export function App() {
     void start()
     return () => {
       active = false
+      window.removeEventListener('online', reconnect)
     }
   }, [auth, api])
   function connect() {
@@ -192,7 +210,7 @@ export function App() {
       if (controller.signal.aborted) return
       setLatestSync({ accountId: account.id, result })
       setNotice('')
-      window.location.hash = '#/sync/' + encodeURIComponent(id)
+      window.location.hash = '#/sync/' + encodeURIComponent(id) + '?result'
     } catch (err) {
       if (!controller.signal.aborted) setNotice(readable(err))
     } finally {

@@ -29,6 +29,7 @@ async function mockSpotify(
     denyUpgrade?: boolean
     existingScope?: boolean
     omitPlaylistTotals?: boolean
+    sourceItems?: MockPlaylist['items']
   } = {},
 ) {
   const playlists: MockPlaylist[] = [
@@ -37,7 +38,7 @@ async function mockSpotify(
       name: 'Road trip',
       owner: { id: 'user' },
       snapshot_id: 's1',
-      items: [track],
+      items: options.sourceItems ?? [track],
     },
     {
       id: 'importdest',
@@ -47,6 +48,10 @@ async function mockSpotify(
       items: [],
     },
   ]
+  const fixtureTracks = new Map(
+    [track, ...(options.sourceItems ?? [])].map((item) => [item.id, item]),
+  )
+  let createdCount = 0
   const writes: { id: string; method: string; uris: string[] }[] = []
   const savedRequests: string[] = []
   await page.addInitScript(
@@ -104,7 +109,7 @@ async function mockSpotify(
     const headers = {
       'access-control-allow-origin': '*',
       'access-control-allow-headers': '*',
-      'access-control-allow-methods': 'GET, POST, PUT, OPTIONS',
+      'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
     }
     if (method === 'OPTIONS') return route.fulfill({ status: 204, headers })
     const json = (body: unknown) => route.fulfill({ headers, json: body })
@@ -126,7 +131,7 @@ async function mockSpotify(
       const body = request.postDataJSON() as { name: string; public: boolean }
       expect(body.public).toBe(false)
       const created = {
-        id: 'cleancopy',
+        id: ++createdCount === 1 ? 'cleancopy' : 'cleancopy' + createdCount,
         name: body.name,
         owner: { id: 'user' },
         snapshot_id: 'c1',
@@ -146,7 +151,10 @@ async function mockSpotify(
       })
     }
     if (path === '/v1/search') return json({ tracks: { items: [track] } })
-    if (path === `/v1/tracks/${trackId}`) return json(track)
+    if (path.startsWith('/v1/tracks/')) {
+      const requested = fixtureTracks.get(path.split('/').at(-1) ?? '')
+      if (requested) return json(requested)
+    }
     const match = path.match(/^\/v1\/playlists\/([^/]+)(\/items)?$/)
     if (match) {
       const playlist = playlists.find((item) => item.id === match[1])
@@ -154,18 +162,38 @@ async function mockSpotify(
       if (!match[2]) return json(playlist)
       if (method === 'GET' && url.searchParams.get('fields') === 'total')
         return json({ total: playlist.items.length })
-      if (method === 'GET')
+      if (method === 'GET') {
+        const offset = Number(url.searchParams.get('offset') ?? 0)
+        const limit = Number(url.searchParams.get('limit') ?? 50)
+        const next = new URL(url)
+        next.searchParams.set('offset', String(offset + limit))
         return json({
-          items: playlist.items.map((item) => ({ item })),
-          offset: 0,
+          items: playlist.items
+            .slice(offset, offset + limit)
+            .map((item) => ({ item })),
+          offset,
           total: playlist.items.length,
-          next: null,
+          next: offset + limit < playlist.items.length ? next.href : null,
         })
+      }
+      if (method === 'DELETE') {
+        const body = request.postDataJSON() as {
+          items: { uri: string }[]
+          snapshot_id: string
+        }
+        expect(body.snapshot_id).toBe(playlist.snapshot_id)
+        const uris = body.items.map(({ uri }) => uri)
+        writes.push({ id: playlist.id, method, uris })
+        playlist.items = playlist.items.filter((item) => !uris.includes(item.uri))
+        playlist.snapshot_id = `${playlist.snapshot_id}x`
+        return json({ snapshot_id: playlist.snapshot_id })
+      }
       const { uris } = request.postDataJSON() as { uris: string[] }
       writes.push({ id: playlist.id, method, uris })
       const next = uris.map((uri) => {
-        if (uri !== track.uri) throw new Error(`Unexpected mock URI: ${uri}`)
-        return track
+        const matchingTrack = fixtureTracks.get(uri.replace(/^spotify:track:/, ''))
+        if (matchingTrack?.uri !== uri) throw new Error(`Unexpected mock URI: ${uri}`)
+        return matchingTrack
       })
       playlist.items = method === 'PUT' ? next : [...playlist.items, ...next]
       playlist.snapshot_id = `${playlist.snapshot_id}x`
@@ -460,4 +488,131 @@ test('preserves an existing library grant when a token refresh omits scope', asy
   await expect(
     page.getByRole('button', { name: 'Enable Liked Songs' }),
   ).toHaveCount(0)
+})
+
+test('browses a clean copy and persists duplicate exclusions across navigation and reload', async ({
+  page,
+  isMobile,
+}) => {
+  if (isMobile) await page.setViewportSize({ width: 320, height: 720 })
+  const otherTrackId = 'B'.repeat(22)
+  const otherTrack = {
+    ...track,
+    id: otherTrackId,
+    uri: 'spotify:track:' + otherTrackId,
+    name: 'Blue in Green',
+    artists: [{ name: 'Miles Davis' }],
+    album: { name: 'Kind of Blue' },
+  }
+  const fillers = Array.from({ length: 78 }, (_, index) => {
+    const id = String(index + 1).padStart(22, '0')
+    return {
+      ...track,
+      id,
+      uri: 'spotify:track:' + id,
+      name: 'Fixture song ' + (index + 1),
+      artists: [{ name: 'Fixture musician' }],
+    }
+  })
+  const sourceItems = [track, ...fillers, otherTrack, track]
+  const { writes, playlists } = await mockSpotify(page, { sourceItems })
+
+  const playlistTracks = (id: string) =>
+    playlists.find((item) => item.id === id)?.items.map(({ uri }) => uri)
+  const sourceOrder = sourceItems.map(({ uri }) => uri)
+  const filteredOrder = sourceItems
+    .filter(({ id }) => id !== track.id)
+    .map(({ uri }) => uri)
+  const managed = (name: string) =>
+    page.getByRole('row').filter({
+      has: page.getByRole('link', { name, exact: true }),
+    })
+  const navigation = page.getByRole('navigation', {
+    name: isMobile ? 'Mobile navigation' : 'Main navigation',
+  })
+
+  await page.goto('./')
+  await navigation
+    .getByRole('link', { name: 'Clean playlist sync', exact: true })
+    .click()
+  expect(writes).toHaveLength(0)
+  for (const [name, id] of [
+    ['Road trip clean A', 'cleancopy'],
+    ['Road trip clean B', 'cleancopy2'],
+  ]) {
+    await page
+      .getByRole('combobox', { name: 'Source', exact: true })
+      .selectOption('source')
+    await page.getByRole('textbox', { name: /Destination name/ }).fill(name)
+    await page.getByRole('button', { name: 'Create and refresh' }).click()
+    await expect(managed(name)).toBeVisible()
+    await expect.poll(() => playlistTracks(id)).toEqual(sourceOrder)
+    await expect(
+      managed(name).getByRole('button', { name: 'Manage', exact: true }),
+    ).toBeEnabled()
+  }
+
+  const firstCopy = managed('Road trip clean A')
+  await firstCopy.getByRole('button', { name: 'Manage', exact: true }).click()
+  const songs = page.getByRole('region', { name: 'Songs in clean playlist' })
+  const songSearch = songs.getByLabel('Search songs')
+  await expect(songSearch).toBeVisible()
+  const exclude = songs.getByRole('button', { name: 'Exclude', exact: true })
+  await expect(exclude).toHaveCount(50)
+  await expect(songs.getByText('Blue in Green', { exact: true })).toHaveCount(0)
+  const pages = songs.getByRole('navigation', { name: 'Song pages' })
+  await pages.getByRole('button', { name: 'Next', exact: true }).click()
+  await expect(exclude).toHaveCount(31)
+  await expect(songs.getByText('Blue in Green', { exact: true })).toBeVisible()
+  await pages.getByRole('button', { name: 'Previous', exact: true }).click()
+  await expect(exclude).toHaveCount(50)
+  for (const query of ['Blue in Green', 'Miles Davis']) {
+    await songSearch.fill(query)
+    await expect(songs.getByText('Blue in Green', { exact: true })).toBeVisible()
+    await expect(exclude).toHaveCount(1)
+  }
+  await songSearch.fill('Coldplay')
+  await expect(exclude).toHaveCount(2)
+  await expect(songs.getByText('Blue in Green', { exact: true })).toHaveCount(0)
+  expect(writes).toHaveLength(2)
+  if (isMobile) {
+    const fitsViewport = await page.evaluate(
+      () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+    )
+    expect(fitsViewport).toBe(true)
+  }
+  await exclude.first().click()
+  await expect.poll(() => playlistTracks('cleancopy')).toEqual(filteredOrder)
+  expect(playlistTracks('source')).toEqual(sourceOrder)
+  expect(playlistTracks('cleancopy2')).toEqual(sourceOrder)
+  expect(writes.slice(2)).toEqual([
+    { id: 'cleancopy', method: 'DELETE', uris: [track.uri] },
+  ])
+
+  await navigation.getByRole('link', { name: 'Overview', exact: true }).click()
+  await page
+    .getByRole('link', { name: /Road trip clean A.*Manage songs/ })
+    .click()
+  await expect(page).toHaveURL(/#\/sync\/cleancopy$/)
+  await page.reload()
+  await expect(songSearch).toBeVisible()
+  const restore = page.getByRole('button', {
+    name: 'Restore and refresh',
+    exact: true,
+  })
+  await expect(restore).toBeVisible()
+  await songs.getByRole('button', { name: 'Reload songs', exact: true }).click()
+  await songSearch.fill('Coldplay')
+  await expect(songs.getByText('No songs match this search.')).toBeVisible()
+  await firstCopy.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(firstCopy.getByRole('cell', { name: /no-change$/ })).toBeVisible()
+  expect(writes).toHaveLength(3)
+
+  await restore.click()
+  await expect.poll(() => playlistTracks('cleancopy')).toEqual(sourceOrder)
+  expect(playlistTracks('source')).toEqual(sourceOrder)
+  expect(playlistTracks('cleancopy2')).toEqual(sourceOrder)
+  expect(writes.slice(3)).toEqual([
+    { id: 'cleancopy', method: 'PUT', uris: sourceOrder },
+  ])
 })

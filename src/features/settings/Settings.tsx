@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Download, FileUp, Plug } from 'lucide-react'
 import type { Account, Spotify } from '../../services/spotify'
 import { accountStorage } from '../../services/storage'
+import { InstallApp } from '../../components/InstallApp'
 import { OperationProgress } from '../../components/OperationProgress'
 import { Button } from '../../components/ui/button'
 
@@ -298,6 +299,7 @@ export function Settings({
           </p>
         )}
       </section>
+      <InstallApp />
       <div aria-live="polite" className={result ? 'notice' : ''}>
         {result}
       </div>

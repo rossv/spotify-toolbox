@@ -70,6 +70,12 @@ export interface Spotify {
     uris: readonly string[],
     signal?: AbortSignal,
   ): Promise<string>
+  remove?(
+    id: string,
+    uri: string,
+    snapshot: string,
+    signal?: AbortSignal,
+  ): Promise<string>
   replace(
     id: string,
     uris: readonly string[],
@@ -367,6 +373,25 @@ export class SpotifyService implements Spotify {
     return this.write(id, uris, 'PUT', signal)
   }
 
+  async remove(
+    id: string,
+    uri: string,
+    snapshot: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (!/^spotify:track:[a-z0-9]+$/i.test(uri) || !snapshot.trim()) {
+      throw new SpotifyError(
+        'Playlist removal requires a valid Spotify track URI and playlist version.',
+      )
+    }
+    return this.updateItems(
+      id,
+      'DELETE',
+      { items: [{ uri }], snapshot_id: snapshot },
+      signal,
+    )
+  }
+
   private async write(
     id: string,
     uris: readonly string[],
@@ -386,10 +411,19 @@ export class SpotifyService implements Spotify {
         'The playlist write contains an invalid Spotify track URI.',
       )
     }
+    return this.updateItems(id, method, { uris }, signal)
+  }
+
+  private async updateItems(
+    id: string,
+    method: 'POST' | 'PUT' | 'DELETE',
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<string> {
     const response = await this.client.jsonWithStatus(
       '/v1/playlists/' + pathId(id) + '/items',
       method,
-      { uris },
+      body,
       signal,
     )
     const snapshot = string(asObject(response.data)?.snapshot_id)

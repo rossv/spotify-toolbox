@@ -105,6 +105,12 @@ function mockSpotify() {
     replace: vi.fn(async (id: string, uris: readonly string[]) =>
       change(id, uris, false),
     ),
+    remove: vi.fn(async (id: string, uri: string, snapshot: string) => {
+      if (id !== destinationId) throw new Error('Unsafe write target')
+      const current = read(id)
+      if (snapshot !== current.playlist.snapshotId) throw new Error('Stale write snapshot')
+      return write(id, current.items.filter((item) => item.uri !== uri).map((item) => item.track))
+    }),
     search: vi.fn(async (): Promise<Track[]> => []),
     track: vi.fn(async (id: string): Promise<Track> => {
       const result = catalog.get('spotify:track:' + id)
@@ -1296,6 +1302,180 @@ describe('clean playlist sync', () => {
       'success',
     ])
     expect(mock.api.append).toHaveBeenCalledTimes(1)
+  })
+
+  it('lists actual destination songs in order and excludes and restores every duplicate occurrence', async () => {
+    await create([a, b, a])
+    await refresh()
+    mock.api.readPlaylist.mockClear()
+    const songs = await service.listManagedSongs(destinationId)
+    expect(mock.api.readPlaylist.mock.calls.map(([id]) => id)).toEqual([destinationId])
+    expect(songs.map(({ position, name, artist, album, trackId }) => ({ position, name, artist, album, trackId })))
+      .toEqual([
+        { position: 1, name: a.name, artist: 'Artist', album: 'Album', trackId: a.id },
+        { position: 2, name: b.name, artist: 'Artist', album: 'Album', trackId: b.id },
+        { position: 3, name: a.name, artist: 'Artist', album: 'Album', trackId: a.id },
+      ])
+
+    expect((await service.excludeManagedSong(destinationId, songs[2])).status).toBe('success')
+    expect(mock.destination()).toEqual([b.uri])
+    expect(await storage.listExclusions(destinationId)).toMatchObject([
+      { trackId: a.id, kind: 'original', provenance: 'manual' },
+    ])
+    expect((await service.restoreManagedSong(destinationId, a.id, 'original')).status).toBe('success')
+    expect(mock.destination()).toEqual([a.uri, b.uri, a.uri])
+  })
+
+  it('excludes all selected duplicate occurrences from a large clean copy with one journaled removal', async () => {
+    const tracks = Array.from({ length: 1180 }, (_, index) => track(index + 1))
+    tracks[500] = tracks[0]
+    mock.write(sourceId, tracks)
+    mock.write(destinationId, tracks)
+    await service.linkExisting(sourceId, destinationId)
+    expect((await refresh()).status).toBe('no-change')
+    const [song] = await service.listManagedSongs(destinationId)
+    const snapshot = mock.read(destinationId).playlist.snapshotId
+    const before = tracks.map(({ uri }) => uri)
+    const desired = before.filter((uri) => uri !== tracks[0].uri)
+    const remove = mock.api.remove.getMockImplementation()!
+    mock.api.remove.mockImplementationOnce(async (id, uri, version) => {
+      expect(await storage.getOperation(destinationId)).toMatchObject({ before, after: desired, desired })
+      return remove(id, uri, version)
+    })
+
+    expect(await service.excludeManagedSong(destinationId, song)).toMatchObject({
+      status: 'success',
+      counts: { added: 0, removed: 2 },
+      report: { batches: { total: 1, attempted: 1, acknowledged: 1 } },
+    })
+    expect(mock.api.remove).toHaveBeenCalledExactlyOnceWith(destinationId, tracks[0].uri, snapshot, undefined)
+    expect(mock.api.append).not.toHaveBeenCalled()
+    expect(mock.api.replace).not.toHaveBeenCalled()
+    expect(mock.destination()).toEqual(desired)
+    expect(await storage.getOperation(destinationId)).toBeUndefined()
+  })
+
+  it('falls back to the normal plan when another ordered change is required', async () => {
+    await create([a, b, c])
+    await refresh()
+    const [song] = await service.listManagedSongs(destinationId)
+    mock.write(sourceId, [a, c, b])
+
+    expect((await service.excludeManagedSong(destinationId, song)).status).toBe('success')
+    expect(mock.api.remove).not.toHaveBeenCalled()
+    expect(mock.api.replace).toHaveBeenCalledExactlyOnceWith(destinationId, [c.uri, b.uri], undefined)
+    expect(mock.destination()).toEqual([c.uri, b.uri])
+  })
+
+  it('reconciles an applied targeted removal without replaying it on an ambiguous response', async () => {
+    await create([a, b])
+    await refresh()
+    const [song] = await service.listManagedSongs(destinationId)
+    const remove = mock.api.remove.getMockImplementation()!
+    mock.api.remove.mockImplementationOnce(async (id, uri, snapshot) => {
+      await remove(id, uri, snapshot)
+      throw new Error('Response lost')
+    })
+
+    expect(await service.excludeManagedSong(destinationId, song)).toMatchObject({
+      status: 'success',
+      report: { batches: { total: 1, attempted: 1, reconciled: 1 } },
+    })
+    expect(mock.api.remove).toHaveBeenCalledTimes(1)
+    expect(mock.api.replace).not.toHaveBeenCalled()
+    expect(mock.destination()).toEqual([b.uri])
+  })
+
+  it('keeps the journal and exclusion without replaying an unconfirmed unapplied removal', async () => {
+    await create([a, b])
+    await refresh()
+    const [song] = await service.listManagedSongs(destinationId)
+    mock.api.remove.mockRejectedValueOnce(new Error('Response lost'))
+
+    expect((await service.excludeManagedSong(destinationId, song)).status).toBe('partial')
+    expect(mock.api.remove).toHaveBeenCalledTimes(1)
+    expect(mock.api.replace).not.toHaveBeenCalled()
+    expect(mock.destination()).toEqual([a.uri, b.uri])
+    expect(await storage.listExclusions(destinationId)).toMatchObject([{ trackId: a.id }])
+    expect(await storage.getOperation(destinationId)).toMatchObject({ before: [a.uri, b.uri], after: [b.uri] })
+  })
+
+  it('keeps the exclusion when source verification fails during immediate application', async () => {
+    await create([a, b])
+    await refresh()
+    const [song] = await service.listManagedSongs(destinationId)
+    mock.api.readPlaylist.mockRejectedValueOnce(new Error('Source is unavailable'))
+
+    expect((await service.excludeManagedSong(destinationId, song)).status).toBe('failed')
+    expect(await storage.listExclusions(destinationId)).toMatchObject([{ trackId: a.id }])
+    expect(mock.destination()).toEqual([a.uri, b.uri])
+    expect(mock.api.replace).not.toHaveBeenCalled()
+    expect((await refresh()).status).toBe('success')
+    expect(mock.destination()).toEqual([b.uri])
+  })
+
+  it('maps a displayed clean substitute to its verified source track', async () => {
+    await create([explicit, a])
+    const clean = track(72, { name: explicit.name, artists: explicit.artists })
+    mock.register(clean)
+    mock.api.search.mockResolvedValue([clean])
+    await service.setAlternatives(destinationId, true)
+    expect((await refresh()).status).toBe('success')
+    const [song] = await service.listManagedSongs(destinationId)
+    expect(song).toMatchObject({ trackId: clean.id, exclusion: { trackId: explicit.id, kind: 'original' } })
+
+    expect((await service.excludeManagedSong(destinationId, song)).status).toBe('success')
+    expect(mock.destination()).toEqual([a.uri])
+    expect(await storage.listExclusions(destinationId)).toMatchObject([{ trackId: explicit.id }])
+  })
+
+  it('blocks a shared displayed ID as both a direct song and a clean substitute', async () => {
+    const clean = track(72, { name: explicit.name, artists: explicit.artists })
+    await create([explicit, clean, b])
+    mock.api.search.mockResolvedValue([clean])
+    await service.setAlternatives(destinationId, true)
+    await refresh()
+    expect(mock.destination()).toEqual([clean.uri, clean.uri, b.uri])
+    const [song] = await service.listManagedSongs(destinationId)
+    expect(song.exclusion).toEqual({ trackId: clean.id, kind: 'original' })
+
+    expect((await service.excludeManagedSong(destinationId, song)).status).toBe('success')
+    expect(mock.destination()).toEqual([b.uri])
+    expect(await storage.listExclusions(destinationId)).toMatchObject([{ trackId: clean.id }])
+    expect((await service.restoreManagedSong(destinationId, clean.id, 'original')).status).toBe('success')
+    expect(mock.destination()).toEqual([clean.uri, clean.uri, b.uri])
+  })
+
+  it('retains a selected output exclusion and requests review when its source mapping is unverified', async () => {
+    const clean = track(72, { name: explicit.name, artists: explicit.artists })
+    mock.write(sourceId, [explicit, b])
+    mock.write(destinationId, [clean, b])
+    mock.api.search.mockResolvedValue([clean])
+    await service.linkExisting(sourceId, destinationId)
+    await service.setAlternatives(destinationId, true)
+    const [song] = await service.listManagedSongs(destinationId)
+    expect(song.exclusion).toEqual({ trackId: clean.id, kind: 'original' })
+
+    const result = await service.excludeManagedSong(destinationId, song)
+    expect(result).toMatchObject({ status: 'review', review: { reason: 'stale-baseline' } })
+    expect(await storage.listExclusions(destinationId)).toMatchObject([{ trackId: clean.id }])
+    expect(mock.destination()).toEqual([clean.uri, b.uri])
+    expect(await service.refresh(destinationId, { recovery: 'repair', reviewToken: result.review?.token }))
+      .toMatchObject({ status: 'success' })
+    expect(mock.destination()).toEqual([b.uri])
+  })
+
+  it('uses the canonical playlist URI for relinked tracks and rejects a stale song selection', async () => {
+    const relinked = { ...a, id: track(72).id, name: 'Relinked recording' }
+    await create([relinked, b])
+    await refresh()
+    const [song] = await service.listManagedSongs(destinationId)
+    expect(song).toMatchObject({ name: relinked.name, trackId: a.id, exclusion: { trackId: a.id } })
+
+    mock.write(destinationId, [b, relinked])
+    await expect(service.excludeManagedSong(destinationId, song)).rejects.toThrow('Reload its songs')
+    expect(await storage.listExclusions(destinationId)).toEqual([])
+    expect(mock.api.replace).not.toHaveBeenCalled()
   })
 
   it('selects only a unique validated clean alternative and maps its removal to the original', async () => {

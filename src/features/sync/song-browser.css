@@ -1,0 +1,80 @@
+.song-browser__list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+.song-browser__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  border: 1px solid var(--border, #3a3a3a);
+  border-radius: 0.65rem;
+  padding: 0.75rem;
+}
+.song-browser__details {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.song-browser__details span {
+  color: var(--muted-foreground, #b9b9b9);
+  font-size: 0.9rem;
+}
+.song-browser__action {
+  flex: 0 0 auto;
+  min-height: 44px;
+}
+@media (max-width: 350px) {
+  .song-browser__row {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+  .song-browser__action {
+    width: 100%;
+  }
+}
+@media (max-width: 640px) {
+  .managed-playlists-table,
+  .managed-playlists-table tbody,
+  .managed-playlists-table tr,
+  .managed-playlists-table td {
+    display: block;
+    width: 100%;
+  }
+  .managed-playlists-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .managed-playlists-table tr {
+    margin-bottom: 0.75rem;
+    border: 1px solid var(--border, #3a3a3a);
+    border-radius: 0.65rem;
+  }
+  .managed-playlists-table td {
+    padding: 0.5rem 0.75rem;
+    overflow-wrap: anywhere;
+  }
+  .managed-playlists-table td::before {
+    content: attr(data-label) ': ';
+    font-weight: 600;
+  }
+  .managed-playlists-table td[data-label='Actions'] {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .managed-playlists-table td[data-label='Actions']::before {
+    flex-basis: 100%;
+  }
+  .managed-playlists-table td[data-label='Actions'] .button {
+    min-height: 44px;
+  }
+}

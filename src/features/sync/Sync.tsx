@@ -17,7 +17,8 @@ import type {
   Substitution,
 } from '../../services/storage'
 import { SyncService } from './index'
-import type { SyncResult } from './index'
+import type { ManagedSong, SyncResult } from './index'
+import { SongBrowser } from './SongBrowser'
 import { inspectSync, type SyncInspection } from './inspection'
 import { RunDiagnostics, InspectionDetails } from './Diagnostics'
 
@@ -91,6 +92,23 @@ export function Sync({
   const [setupMessage, setSetupMessage] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [exclusions, setExclusions] = useState<Exclusion[]>([])
+  const [detailsOwner, setDetailsOwner] = useState('')
+  const activeSelected = useRef(selectedId)
+  const detailGeneration = useRef(0)
+  useEffect(() => {
+    activeSelected.current = selectedId
+    detailGeneration.current++
+  }, [selectedId])
+  const [songList, setSongList] = useState<{
+    relationshipId: string
+    songs: ManagedSong[]
+  } | null>(null)
+  const [songLabels, setSongLabels] = useState<Record<string, string>>({})
+  const [songError, setSongError] = useState('')
+  useEffect(() => {
+    setSongError('')
+  }, [selectedId])
+  const detailsRef = useRef<HTMLDivElement>(null)
   const [substitutions, setSubstitutions] = useState<Substitution[]>([])
   const [excludeValue, setExcludeValue] = useState('')
   const [excludeKind, setExcludeKind] = useState<'original' | 'candidate'>(
@@ -230,6 +248,8 @@ export function Sync({
   }, [load, storage, spotify])
 
   const loadDetails = useCallback(async () => {
+    if (activeSelected.current !== selectedId) return
+    const generation = ++detailGeneration.current
     if (!storage || !selectedId) {
       setExclusions([])
       setSubstitutions([])
@@ -239,8 +259,14 @@ export function Sync({
       storage.listExclusions(selectedId),
       storage.listSubstitutions(selectedId),
     ])
+    if (
+      generation !== detailGeneration.current ||
+      activeSelected.current !== selectedId
+    )
+      return
     setExclusions(excluded)
     setSubstitutions(mappings)
+    setDetailsOwner(selectedId)
   }, [storage, selectedId])
   useEffect(() => {
     void loadDetails().catch((err) => setError(message(err)))
@@ -257,6 +283,23 @@ export function Sync({
 
   const selected = relationships.find((item) => item.id === selectedId)
   const result = selectedId ? results[selectedId] : undefined
+  const deepLinkFocused = useRef('')
+  const openSongsRef = useRef<(id: string) => void>(() => {})
+  useEffect(() => {
+    openSongsRef.current = (id) => {
+      void action((signal) => browseSongs(id, signal), true, id)
+    }
+  })
+  useEffect(() => {
+    const id = relationshipFromHash()
+    if (!id || id !== selectedId || !selected || deepLinkFocused.current === id)
+      return
+    deepLinkFocused.current = id
+    detailsRef.current?.focus({ preventScroll: true })
+    detailsRef.current?.scrollIntoView({ block: 'start' })
+    if (!location.hash.endsWith('?result')) openSongsRef.current(id)
+  }, [selected, selectedId])
+
   const eligibleDestinations = sources.filter(
     (playlist) =>
       playlist.id !== sourceId &&
@@ -339,7 +382,9 @@ export function Sync({
   async function action(
     fn: (signal: AbortSignal) => Promise<void>,
     cancelable = false,
+    errorRelationship?: string,
   ) {
+    if (controller.current) return
     const current = new AbortController()
     controller.current = current
     cancelableRef.current = cancelable
@@ -350,13 +395,134 @@ export function Sync({
     try {
       await fn(current.signal)
     } catch (err) {
-      setError(message(err))
+      if (!current.signal.aborted) {
+        if (errorRelationship && activeSelected.current === errorRelationship)
+          setSongError(message(err))
+        else if (!errorRelationship) setError(message(err))
+      }
     } finally {
       controller.current = null
       cancelableRef.current = false
       setCanCancel(false)
       setBusy(false)
       setProgress(null)
+    }
+  }
+  async function recordResult(id: string, next: SyncResult) {
+    setResults((previous) => ({ ...previous, [id]: next }))
+    const relationship =
+      relationships.find((item) => item.id === id) ??
+      (await storage?.getManagedPlaylist(id))
+    if (relationship)
+      setCounts((previous) => ({
+        ...previous,
+        ...(next.report?.sourceTotal !== undefined
+          ? { [relationship.sourceId]: next.report.sourceTotal }
+          : {}),
+        [relationship.destinationId]:
+          next.report?.destination && !next.report.destination.mayBeStale
+            ? next.report.destination.count
+            : null,
+      }))
+    onResult?.(next)
+  }
+  async function browseSongs(id: string, signal: AbortSignal) {
+    if (!service) return
+    setSongError('')
+    setProgress({ message: 'Loading songs in the clean playlist…' })
+    const songs = await service.listManagedSongs(id, signal)
+    if (!signal.aborted) setSongList({ relationshipId: id, songs })
+  }
+  async function finishSongChange(
+    id: string,
+    result: SyncResult,
+    signal: AbortSignal,
+  ) {
+    await recordResult(id, result)
+    // Keep the search field and rows mounted while Spotify rereads the copy.
+    try {
+      if (!signal.aborted) await browseSongs(id, signal)
+      if (signal.aborted) setSongList(null)
+    } catch (error) {
+      setSongList(null)
+      throw error
+    }
+  }
+  async function excludeSong(
+    id: string,
+    song: ManagedSong,
+    signal: AbortSignal,
+  ) {
+    if (
+      !service ||
+      !song.exclusion ||
+      (song.sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
+    )
+      return
+    setSongError('')
+    setProgress({
+      message: 'Saving exclusion and refreshing the clean playlist…',
+    })
+    try {
+      const next = await service.excludeManagedSong(id, song, {
+        signal,
+        onProgress: (message, completed, total) => {
+          if (!signal.aborted) setProgress({ message, completed, total })
+        },
+      })
+      setSongLabels((previous) => ({
+        ...previous,
+        [`${id}:${song.exclusion!.kind}:${song.exclusion!.trackId}`]: `${song.name} — ${song.artist}`,
+      }))
+      await finishSongChange(
+        id,
+        {
+          ...next,
+          message: `Exclusion saved for “${song.name}”. ${next.message}`,
+        },
+        signal,
+      )
+    } finally {
+      await loadDetails()
+    }
+  }
+  async function restoreSong(
+    id: string,
+    entry: Exclusion,
+    signal: AbortSignal,
+  ) {
+    if (
+      !service ||
+      detailsOwner !== id ||
+      (selected?.sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
+    )
+      return
+    setSongError('')
+    setProgress({
+      message: 'Restoring song and refreshing the clean playlist…',
+    })
+    try {
+      const next = await service.restoreManagedSong(
+        id,
+        entry.trackId,
+        entry.kind,
+        {
+          signal,
+          onProgress: (message, completed, total) => {
+            if (!signal.aborted) setProgress({ message, completed, total })
+          },
+        },
+      )
+      await finishSongChange(
+        id,
+        {
+          ...next,
+          message: `Exclusion removed. ${next.message}`,
+        },
+        signal,
+      )
+    } finally {
+      await loadDetails()
     }
   }
   async function refresh(
@@ -400,22 +566,8 @@ export function Sync({
           })
       },
     })
-    setResults((previous) => ({ ...previous, [id]: next }))
-    const relationship =
-      relationships.find((item) => item.id === id) ??
-      (await storage?.getManagedPlaylist(id))
-    if (relationship)
-      setCounts((previous) => ({
-        ...previous,
-        ...(next.report?.sourceTotal !== undefined
-          ? { [relationship.sourceId]: next.report.sourceTotal }
-          : {}),
-        [relationship.destinationId]:
-          next.report?.destination && !next.report.destination.mayBeStale
-            ? next.report.destination.count
-            : null,
-      }))
-    onResult?.(next)
+    setSongList(null)
+    await recordResult(id, next)
     await loadDetails()
   }
   async function inspect(id: string, signal: AbortSignal) {
@@ -727,19 +879,19 @@ export function Sync({
               </button>
             </div>
             <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Destination</th>
-                    <th>Source</th>
-                    <th>Status</th>
-                    <th>Actions</th>
+              <table className="managed-playlists-table" role="table">
+                <thead role="rowgroup">
+                  <tr role="row">
+                    <th role="columnheader">Destination</th>
+                    <th role="columnheader">Source</th>
+                    <th role="columnheader">Status</th>
+                    <th role="columnheader">Actions</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody role="rowgroup">
                   {relationships.map((item) => (
-                    <tr key={item.id}>
-                      <td>
+                    <tr key={item.id} role="row">
+                      <td role="cell" data-label="Destination">
                         <a
                           href={`https://open.spotify.com/playlist/${encodeURIComponent(item.destinationId)}`}
                           target="_blank"
@@ -751,7 +903,7 @@ export function Sync({
                           · {countLabel(item.destinationId)}
                         </span>
                       </td>
-                      <td>
+                      <td role="cell" data-label="Source">
                         <a
                           href={
                             item.sourceId === LIKED_SONGS_ID
@@ -771,7 +923,7 @@ export function Sync({
                             : countLabel(item.sourceId)}
                         </span>
                       </td>
-                      <td>
+                      <td role="cell" data-label="Status">
                         {item.sourceId === LIKED_SONGS_ID &&
                         !hasLibraryReadScope
                           ? 'Permission needed'
@@ -780,11 +932,26 @@ export function Sync({
                               ? 'Pending verification'
                               : 'Ready'))}
                       </td>
-                      <td>
+                      <td role="cell" data-label="Actions">
                         <button
                           className="button button--secondary"
                           disabled={busy}
-                          onClick={() => setSelectedId(item.id)}
+                          onClick={() => {
+                            setSelectedId(item.id)
+                            setSongError('')
+                            void action(
+                              (signal) => browseSongs(item.id, signal),
+                              true,
+                              item.id,
+                            )
+                            requestAnimationFrame(() => {
+                              detailsRef.current?.focus({ preventScroll: true })
+                              detailsRef.current?.scrollIntoView({
+                                behavior: 'smooth',
+                                block: 'start',
+                              })
+                            })
+                          }}
                         >
                           Manage
                         </button>{' '}
@@ -831,7 +998,7 @@ export function Sync({
         )}
       </div>
       {selected && (
-        <div className="panel stack">
+        <div className="panel stack" ref={detailsRef} tabIndex={-1}>
           <div>
             <p className="eyebrow">Managing playlist</p>
             <h2>{selected.destinationName}</h2>
@@ -852,6 +1019,140 @@ export function Sync({
               </button>
             </div>
           )}
+          {result && (
+            <div className="status" role="status">
+              <strong>{result.status}</strong>: {result.message}
+              {result.counts && (
+                <p>
+                  {Object.entries(result.counts)
+                    .map(([key, value]) => `${key}: ${value}`)
+                    .join(' · ')}
+                </p>
+              )}
+            </div>
+          )}
+          <SongBrowser
+            key={selected.id}
+            songs={
+              songList?.relationshipId === selected.id ? songList.songs : null
+            }
+            busy={busy}
+            canEdit={
+              selected.sourceId !== LIKED_SONGS_ID || hasLibraryReadScope
+            }
+            error={songError}
+            onLoad={() =>
+              void action(
+                (signal) => browseSongs(selected.id, signal),
+                true,
+                selected.id,
+              )
+            }
+            onExclude={(song) =>
+              void action(
+                (signal) => excludeSong(selected.id, song, signal),
+                true,
+                selected.id,
+              )
+            }
+          />
+          <div className="stack">
+            <h3>Track exclusions</h3>
+            <p className="muted">
+              An exclusion applies to every occurrence. Paste a Spotify track
+              link, URI, or ID. Restoring an exclusion immediately refreshes the
+              copy.
+            </p>
+            <label className="form-field">
+              Track link or ID
+              <input
+                value={excludeValue}
+                onChange={(event) => setExcludeValue(event.target.value)}
+                placeholder="Spotify track link or ID"
+                disabled={busy}
+              />
+            </label>
+            <label className="form-field">
+              Exclude as
+              <select
+                value={excludeKind}
+                onChange={(event) =>
+                  setExcludeKind(event.target.value as 'original' | 'candidate')
+                }
+                disabled={busy}
+              >
+                <option value="original">Original source track</option>
+                <option value="candidate">Alternative track</option>
+              </select>
+            </label>
+            <div>
+              <button
+                className="button button--secondary"
+                disabled={
+                  busy ||
+                  !trackId(excludeValue) ||
+                  (selected.sourceId === LIKED_SONGS_ID && !hasLibraryReadScope)
+                }
+                onClick={() =>
+                  void action(async () => {
+                    await service?.exclude(
+                      selected.id,
+                      trackId(excludeValue),
+                      excludeKind,
+                    )
+                    setExcludeValue('')
+                    await loadDetails()
+                  })
+                }
+              >
+                Add exclusion
+              </button>
+            </div>
+            {detailsOwner !== selected.id ? (
+              <p className="muted">Loading exclusions…</p>
+            ) : exclusions.length ? (
+              <ul>
+                {exclusions.map((entry) => (
+                  <li key={`${entry.kind}:${entry.trackId}`}>
+                    {songLabels[
+                      `${selected.id}:${entry.kind}:${entry.trackId}`
+                    ] ? (
+                      <>
+                        {
+                          songLabels[
+                            `${selected.id}:${entry.kind}:${entry.trackId}`
+                          ]
+                        }{' '}
+                        ·{' '}
+                      </>
+                    ) : null}
+                    <code>{entry.trackId}</code> · {entry.kind} ·{' '}
+                    {entry.provenance}{' '}
+                    <button
+                      className="button button--secondary"
+                      disabled={
+                        busy ||
+                        detailsOwner !== selected.id ||
+                        (selected.sourceId === LIKED_SONGS_ID &&
+                          !hasLibraryReadScope)
+                      }
+                      onClick={() =>
+                        void action(
+                          (signal) => restoreSong(selected.id, entry, signal),
+                          true,
+                          selected.id,
+                        )
+                      }
+                    >
+                      Restore and refresh
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="muted">No custom exclusions.</p>
+            )}
+          </div>
           <label>
             <input
               type="checkbox"
@@ -871,18 +1172,6 @@ export function Sync({
             Alternatives are optional and checked conservatively. Review
             uncertain matches below. Changes apply on the next refresh.
           </p>
-          {result && (
-            <div className="status" role="status">
-              <strong>{result.status}</strong>: {result.message}
-              {result.counts && (
-                <p>
-                  {Object.entries(result.counts)
-                    .map(([key, value]) => `${key}: ${value}`)
-                    .join(' · ')}
-                </p>
-              )}
-            </div>
-          )}
           {(result?.status === 'partial' ||
             result?.status === 'review' ||
             result?.status === 'failed') && (
@@ -1085,84 +1374,7 @@ export function Sync({
               ))}
             </div>
           )}
-          <div className="stack">
-            <h3>Track exclusions</h3>
-            <p className="muted">
-              An exclusion applies to every occurrence. Paste a Spotify track
-              link, URI, or ID; restore an exclusion to make it eligible on the
-              next refresh.
-            </p>
-            <label className="form-field">
-              Track link or ID
-              <input
-                value={excludeValue}
-                onChange={(event) => setExcludeValue(event.target.value)}
-                placeholder="Spotify track link or ID"
-                disabled={busy}
-              />
-            </label>
-            <label className="form-field">
-              Exclude as
-              <select
-                value={excludeKind}
-                onChange={(event) =>
-                  setExcludeKind(event.target.value as 'original' | 'candidate')
-                }
-                disabled={busy}
-              >
-                <option value="original">Original source track</option>
-                <option value="candidate">Alternative track</option>
-              </select>
-            </label>
-            <div>
-              <button
-                className="button button--secondary"
-                disabled={busy || !trackId(excludeValue)}
-                onClick={() =>
-                  void action(async () => {
-                    await service?.exclude(
-                      selected.id,
-                      trackId(excludeValue),
-                      excludeKind,
-                    )
-                    setExcludeValue('')
-                    await loadDetails()
-                  })
-                }
-              >
-                Add exclusion
-              </button>
-            </div>
-            {exclusions.length ? (
-              <ul>
-                {exclusions.map((entry) => (
-                  <li key={`${entry.kind}:${entry.trackId}`}>
-                    <code>{entry.trackId}</code> · {entry.kind} ·{' '}
-                    {entry.provenance}{' '}
-                    <button
-                      className="button button--secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        void action(async () => {
-                          await service?.restore(
-                            selected.id,
-                            entry.trackId,
-                            entry.kind,
-                          )
-                          await loadDetails()
-                        })
-                      }
-                    >
-                      Restore
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="muted">No custom exclusions.</p>
-            )}
-          </div>
-          {substitutions.length > 0 && (
+          {detailsOwner === selected.id && substitutions.length > 0 && (
             <div>
               <h3>Saved alternative decisions</h3>
               <ul>

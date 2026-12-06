@@ -1,6 +1,6 @@
 # Architecture
 
-The dashboard and hash router are static React components. The production build lives under the repository subpath on GitHub Pages. App initialization completes the PKCE callback before rendering feature routes. The manifest supports installation in compatible browsers. A narrowly scoped service worker caches same-origin versioned build assets. Spotify operations require connectivity. Fonts and artwork ship with the app.
+The dashboard and hash router are static React components. The production build lives under the repository subpath on GitHub Pages. App initialization completes the PKCE callback before rendering feature routes. The installable web app uses a build-versioned service worker to precache its static shell for offline launch. Spotify requests and OAuth callback URLs bypass that cache. An available update can be applied after a running sync finishes. Fonts and artwork ship with the app.
 
 ## Feature boundaries
 
@@ -24,6 +24,8 @@ A lost response can mean Spotify applied the write. Both features read the resul
 Web Locks serialize account operations across participating tabs, including changes affecting multiple playlists. Browsers without Web Locks serialize operations within one tab. Use a single tab in those browsers. The lock cannot coordinate other devices or Spotify clients.
 
 The account’s most recent 250 activity entries are retained locally. Backups contain configuration and verified IDs, including baseline mappings. They omit credentials, activity and pending operations. Restoring validates Spotify ownership and makes imported state stale. A pending operation must be resolved before clearing storage through Settings.
+
+Browsing songs reads the selected destination and holds its display metadata in memory. Searching and paging those results require no further Spotify requests. Excluding a row verifies its playlist snapshot, persists the relationship’s exclusion, and starts a journaled refresh. When the only change is to remove all occurrences of that recording, a single snapshot-qualified removal handles the entire playlist. Sync verifies the remaining tracks in order. A verified source mapping identifies the original track for a substitution. If several originals share the same recording or no verified mapping is available, the rule targets the selected recording ID.
 
 ## Verification
 

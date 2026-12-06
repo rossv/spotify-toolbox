@@ -41,6 +41,19 @@ export type SyncProgress = (
   total?: number,
 ) => void
 
+export interface ManagedSong {
+  relationshipId: string
+  sourceId: string
+  snapshotId: string
+  position: number
+  trackId?: string
+  name: string
+  artist: string
+  album: string
+  excluded: boolean
+  exclusion?: Pick<Exclusion, 'trackId' | 'kind'>
+}
+
 export interface SyncRefreshOptions {
   signal?: AbortSignal
   recovery?: 'repair' | 'accept-removals'
@@ -424,37 +437,166 @@ export class SyncService {
     return relationship
   }
 
+  async listManagedSongs(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<ManagedSong[]> {
+    const relationship = await this.storage.getManagedPlaylist(id)
+    if (!relationship) throw new SyncError('This relationship no longer exists.')
+    const account = await this.account(signal)
+    const { destinationId, sourceId } = relationship
+    const read = await this.api.readPlaylist(destinationId, signal)
+    requireOwner(read.playlist, destinationId, account)
+    const { snapshotId } = read.playlist
+    const originals = await this.verifiedOriginals(relationship, snapshotId)
+    const exclusions = await this.storage.listExclusions(id)
+    const excludedIds = new Set(
+      exclusions
+        .filter(({ kind }) => kind === 'original')
+        .map(({ trackId }) => trackId),
+    )
+    signal?.throwIfAborted()
+
+    return read.items.map(({ uri, track }, index) => {
+      const trackId = trackIdFromUri(uri ?? '')
+      // The exact displayed ID is the fallback when its source mapping is
+      // missing or shared. Original-ID exclusions also block that ID as a candidate.
+      const originalId = trackId ? originals.get(trackId) ?? trackId : undefined
+      return {
+        relationshipId: id,
+        sourceId,
+        snapshotId,
+        position: index + 1,
+        trackId,
+        name: track?.name ?? 'Unavailable item',
+        artist: track?.artists.join(', ') ?? '',
+        album: track?.album ?? '',
+        excluded: originalId !== undefined && excludedIds.has(originalId),
+        exclusion: originalId
+          ? { trackId: originalId, kind: 'original' }
+          : undefined,
+      }
+    })
+  }
+
+  private async verifiedOriginals(
+    relationship: ManagedPlaylist,
+    snapshotId: string,
+  ): Promise<Map<string, string | null>> {
+    const originals = new Map<string, string | null>()
+    const baseline = await this.storage.getSyncState(relationship.id)
+    if (
+      !baseline ||
+      baseline.stale ||
+      baseline.destinationSnapshot !== snapshotId ||
+      (await this.storage.getOperation(relationship.destinationId))
+    ) return originals
+    for (const { uri, originalId } of baseline.mappings) {
+      const output = trackIdFromUri(uri)
+      if (!output) continue
+      const previous = originals.get(output)
+      originals.set(
+        output,
+        previous === undefined || previous === originalId ? originalId : null,
+      )
+    }
+    return originals
+  }
+
+  async excludeManagedSong(
+    id: string,
+    song: ManagedSong,
+    { signal, onProgress }: SyncRefreshOptions = {},
+  ): Promise<SyncResult> {
+    const trackId = song.trackId
+    const uri = `spotify:track:${trackId ?? ''}`
+    if (!trackId || !trackIdFromUri(uri)) {
+      throw new SyncError('Select an available song from this clean copy.')
+    }
+    await this.change(id, async (relationship) => {
+      if (
+        song.relationshipId !== id ||
+        song.sourceId !== relationship.sourceId ||
+        !song.exclusion
+      ) {
+        throw new SyncError('Select an available song from this clean copy.')
+      }
+
+      const account = await this.account(signal)
+      const destination = await this.api.playlist(
+        relationship.destinationId,
+        signal,
+      )
+      requireOwner(destination, relationship.destinationId, account)
+      const originals = await this.verifiedOriginals(
+        relationship,
+        destination.snapshotId,
+      )
+      const originalId = originals.get(trackId) ?? trackId
+      if (
+        destination.snapshotId !== song.snapshotId ||
+        song.exclusion.kind !== 'original' ||
+        originalId !== song.exclusion.trackId
+      ) {
+        throw new SyncError(
+          'The clean copy changed. Reload its songs and select the song again.',
+        )
+      }
+      signal?.throwIfAborted()
+      await this.saveExclusion(id, originalId, 'original')
+    })
+    return this.refreshWithSelectedRemoval(id, { signal, onProgress }, uri)
+  }
+
+  async restoreManagedSong(
+    id: string,
+    trackId: string,
+    kind: Exclusion['kind'],
+    { signal, onProgress }: SyncRefreshOptions = {},
+  ): Promise<SyncResult> {
+    await this.restore(id, trackId, kind, signal)
+    return this.refresh(id, { signal, onProgress })
+  }
+
+  private async saveExclusion(
+    id: string,
+    trackId: string,
+    kind: Exclusion['kind'],
+  ): Promise<void> {
+    if (!trackIdFromUri(`spotify:track:${trackId}`))
+      throw new SyncError('Enter a valid Spotify track ID.')
+    await this.storage.putExclusions(
+      [
+        {
+          relationshipId: id,
+          trackId,
+          kind,
+          provenance: 'manual',
+          createdAt: Date.now(),
+        },
+      ],
+      true,
+    )
+  }
+
   async exclude(
     id: string,
     trackId: string,
     kind: Exclusion['kind'] = 'original',
   ): Promise<void> {
-    await this.change(id, async () => {
-      if (!trackIdFromUri(`spotify:track:${trackId}`))
-        throw new SyncError('Enter a valid Spotify track ID.')
-      await this.storage.putExclusions(
-        [
-          {
-            relationshipId: id,
-            trackId,
-            kind,
-            provenance: 'manual',
-            createdAt: Date.now(),
-          },
-        ],
-        true,
-      )
-    })
+    await this.change(id, () => this.saveExclusion(id, trackId, kind))
   }
 
   async restore(
     id: string,
     trackId: string,
     kind: Exclusion['kind'] = 'original',
+    signal?: AbortSignal,
   ): Promise<void> {
-    await this.change(id, async () =>
-      this.storage.deleteExclusion(id, kind, trackId, true),
-    )
+    await this.change(id, async () => {
+      signal?.throwIfAborted()
+      await this.storage.deleteExclusion(id, kind, trackId, true)
+    })
   }
 
   async setAlternatives(id: string, enabled: boolean): Promise<void> {
@@ -534,6 +676,14 @@ export class SyncService {
     id: string,
     options: SyncRefreshOptions = {},
   ): Promise<SyncResult> {
+    return this.refreshWithSelectedRemoval(id, options)
+  }
+
+  private async refreshWithSelectedRemoval(
+    id: string,
+    options: SyncRefreshOptions,
+    selectedRemovalUri?: string,
+  ): Promise<SyncResult> {
     let destinationId: string | undefined
     let operationRecorded = false
     let result: SyncResult
@@ -558,9 +708,15 @@ export class SyncService {
           operationRecorded = Boolean(
             await this.storage.getOperation(lockedDestination),
           )
-          return this.run(relationship, options, report, () => {
-            operationRecorded = true
-          })
+          return this.run(
+            relationship,
+            options,
+            report,
+            () => {
+              operationRecorded = true
+            },
+            selectedRemovalUri,
+          )
         },
       )
     } catch (error) {
@@ -629,6 +785,7 @@ export class SyncService {
     }: SyncRefreshOptions,
     report: SyncRunReport,
     record: () => void,
+    selectedRemovalUri?: string,
   ): Promise<SyncResult> {
     const { id, sourceId, destinationId } = relationship
     const librarySource = sourceId === LIKED_SONGS_ID
@@ -863,9 +1020,20 @@ export class SyncService {
     const desired = mappings.map(({ uri }) => uri)
     report.expectedCount = desired.length
     const replaces = !sameSequence(before, desired.slice(0, before.length))
-    report.batches.total = replaces
-      ? Math.max(1, Math.ceil(desired.length / batchLimit))
-      : Math.ceil((desired.length - before.length) / batchLimit)
+    const remove = this.api.remove?.bind(this.api)
+    const singleRemoval =
+      remove &&
+      selectedRemovalUri &&
+      desired.length < before.length &&
+      sameSequence(before.filter((uri) => uri !== selectedRemovalUri), desired)
+        ? (snapshotId: string) =>
+            remove(destinationId, selectedRemovalUri, snapshotId, signal)
+        : undefined
+    report.batches.total = singleRemoval
+      ? 1
+      : replaces
+        ? Math.max(1, Math.ceil(desired.length / batchLimit))
+        : Math.ceil((desired.length - before.length) / batchLimit)
     const unchanged = sameSequence(before, desired)
     if (!unchanged && recovery !== 'repair' && !acceptedRemovals) {
       if (baseline?.stale || (!baseline && !pending && before.length))
@@ -1006,19 +1174,17 @@ export class SyncService {
 
     let actual = before
     if (!unchanged) {
-      const mutate = async (kind: 'replace' | 'append', batch: string[]) => {
+      const mutate = async (
+        message: string,
+        expected: string[],
+        perform: (snapshotId: string) => Promise<string>,
+        completed = 0,
+      ) => {
         await checkBeforeNextBatch()
         report.stage = 'writing'
         report.batches.current =
           report.batches.acknowledged + report.batches.reconciled + 1
-        onProgress?.(
-          kind === 'append'
-            ? `Adding tracks ${actual.length + 1}–${actual.length + batch.length} of ${desired.length} to the clean copy`
-            : 'Replacing the contents of the clean copy',
-          kind === 'append' ? actual.length : 0,
-          desired.length,
-        )
-        const expected = kind === 'append' ? [...actual, ...batch] : batch
+        onProgress?.(message, completed, desired.length)
         await this.storage.putOperation({
           destinationId,
           kind: 'sync',
@@ -1036,7 +1202,7 @@ export class SyncService {
           const mayBeStaleBeforeAttempt = report.destination?.mayBeStale
           if (report.destination) report.destination.mayBeStale = true
           try {
-            const token = await this.api[kind](destinationId, batch, signal)
+            const token = await perform(snapshot)
             acknowledged = { token, before: actual, after: expected }
             report.batches.acknowledged++
             break
@@ -1121,7 +1287,7 @@ export class SyncService {
             delete report.issue
             onProgress?.(
               'Trying the same batch again',
-              kind === 'append' ? actual.length : 0,
+              completed,
               desired.length,
             )
           }
@@ -1130,14 +1296,32 @@ export class SyncService {
         onProgress?.('Updating the clean copy', actual.length, desired.length)
       }
 
-      let offset = before.length
-      if (replaces) {
-        const first = desired.slice(0, batchLimit)
-        await mutate('replace', first)
-        offset = first.length
-      }
-      for (; offset < desired.length; offset += batchLimit) {
-        await mutate('append', desired.slice(offset, offset + batchLimit))
+      if (singleRemoval) {
+        await mutate(
+          'Removing the selected song from the clean copy',
+          desired,
+          singleRemoval,
+        )
+      } else {
+        let offset = before.length
+        if (replaces) {
+          const first = desired.slice(0, batchLimit)
+          await mutate(
+            'Replacing the contents of the clean copy',
+            first,
+            () => this.api.replace(destinationId, first, signal),
+          )
+          offset = first.length
+        }
+        for (; offset < desired.length; offset += batchLimit) {
+          const batch = desired.slice(offset, offset + batchLimit)
+          await mutate(
+            `Adding tracks ${actual.length + 1}–${actual.length + batch.length} of ${desired.length} to the clean copy`,
+            [...actual, ...batch],
+            () => this.api.append(destinationId, batch, signal),
+            actual.length,
+          )
+        }
       }
       delete report.batches.current
       report.stage = 'verifying-destination'

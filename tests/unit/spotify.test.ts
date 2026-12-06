@@ -322,6 +322,27 @@ describe('Spotify API', () => {
     expect(request).toHaveBeenCalledTimes(3)
   })
 
+  it('removes one track URI from a playlist against its observed snapshot', async () => {
+    const { request, api } = harness()
+    request.mockResolvedValueOnce(Response.json({ snapshot_id: 'new' }))
+    await expect(api.remove('list', track.uri, 'previous')).resolves.toBe('new')
+    const [url, options] = request.mock.calls[0]
+    expect(String(url)).toBe('https://api.spotify.com/v1/playlists/list/items')
+    expect(options).toMatchObject({ method: 'DELETE', headers: { 'Content-Type': 'application/json' } })
+    expect(JSON.parse(String(options?.body))).toEqual({ items: [{ uri: track.uri }], snapshot_id: 'previous' })
+  })
+
+  it('validates a targeted removal and does not replay an unconfirmed response', async () => {
+    const { request, api } = harness()
+    await expect(api.remove('list', 'spotify:episode:episode', 'previous')).rejects.toThrow('valid Spotify track URI')
+    await expect(api.remove('list', track.uri, '')).rejects.toThrow('playlist version')
+    await expect(api.remove(LIKED_SONGS_ID, track.uri, 'previous')).rejects.toThrow('ID is invalid')
+    expect(request).not.toHaveBeenCalled()
+    request.mockResolvedValueOnce(Response.json({}, { status: 200 }))
+    await expect(api.remove('list', track.uri, 'previous')).rejects.toMatchObject({ status: 200 })
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
   it('submits each write once, surfaces uncertain results, and enforces size limits', async () => {
     const { request, api } = harness()
     request

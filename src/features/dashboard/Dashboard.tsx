@@ -103,10 +103,13 @@ export function Dashboard({
               <div className="managed-row" key={item.id}>
                 <span className="playlist-thumb">♫</span>
                 <div>
-                  <a href={`#/sync/${encodeURIComponent(item.id)}`}>
-                    {item.name}
+                  <a
+                    className="managed-playlist-link"
+                    href={`#/sync/${encodeURIComponent(item.id)}`}
+                  >
+                    <strong>{item.name}</strong>
+                    <span>Manage songs</span>
                   </a>
-                  <p>Managed playlist</p>
                 </div>
                 <button
                   className="button button--secondary"

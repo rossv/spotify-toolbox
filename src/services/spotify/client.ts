@@ -108,7 +108,7 @@ export class SpotifyClient {
 
   async json(
     path: string,
-    method: 'GET' | 'POST' | 'PUT' = 'GET',
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET',
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<unknown> {
@@ -117,7 +117,7 @@ export class SpotifyClient {
 
   async jsonWithStatus(
     path: string,
-    method: 'GET' | 'POST' | 'PUT' = 'GET',
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET',
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<{ data: unknown; status: number }> {

@@ -26,6 +26,18 @@ The playlist selectors and managed playlist list show source and destination cou
 
 Select **Refresh** beside the linked playlist when ready. If a populated playlist differs from the planned clean copy, the first refresh pauses for review. Choosing **Continue with repair** can remove extra tracks and restore missing ones. To bring over custom exclusions and alternative selections, export a configuration backup from **Settings** on the original computer and restore it on the new one.
 
+## Find and exclude a song
+
+In **Clean playlist sync**, tap **Manage** beside a clean copy to open its songs. You can also tap the copy’s name under **Managed playlists** on the dashboard. Search by title, artist or album across the whole destination, including tracks beyond the current page. Tap **Exclude** beside a song to save a rule for this copy and start a refresh. The rule applies to every occurrence. The original playlist and Liked Songs stay intact.
+
+If Spotify interrupts the refresh or the app asks you to review a change, the saved exclusion still applies on the next refresh. Use **Restore and refresh** in the copy’s exclusions to make the song eligible again. Rules stay in this browser and can travel with a Settings backup.
+
+## Install on your phone
+
+Open the app in your phone’s browser. In Android Chrome, use **Install app** in Settings when available, or choose **Install app** from Chrome’s menu. In iPhone Safari, tap **Share → Add to Home Screen** and enable **Open as Web App** if offered.
+
+After the first online load, the installed Toolbox can open offline. Browsing Spotify playlists and applying changes require an internet connection. When Toolbox offers an update, finish any active sync before selecting **Update app**.
+
 ## Investigate a partial clean sync
 
 For help diagnosing an interrupted refresh, open **Run details** and choose **Copy run summary**. It includes the app build, the step where the run stopped, batch counts and any reported HTTP status. Track lists and playlist names stay out of the summary.

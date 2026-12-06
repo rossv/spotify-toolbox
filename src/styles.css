@@ -890,3 +890,20 @@ label {
 @media (max-width: 700px) {
   .operation-progress { top: 6px; padding: 12px; }
 }
+
+.pwa-notice {
+  position: fixed;
+  z-index: 30;
+  right: 16px;
+  bottom: 16px;
+  max-width: min(390px, calc(100vw - 32px));
+  padding: 14px 16px;
+  background: #263125;
+  border: 1px solid #53654a;
+  color: #e6efdc;
+  box-shadow: 0 6px 18px #0006;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.pwa-notice p + div, .pwa-notice button { margin-top: 10px; }
+@media (max-width: 700px) { .pwa-notice { bottom: 74px; } }
