@@ -1,4 +1,4 @@
-# Spotify Toolbox
+# Playlist Toolbox
 
 A personal playlist workspace built with React, TypeScript and Vite for [GitHub Pages](https://rossv.github.io/spotify-toolbox/). Everything runs in your browser.
 

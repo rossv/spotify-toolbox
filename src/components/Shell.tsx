@@ -24,12 +24,12 @@ export function Shell({ route, accountName, onConnect, children }: ShellProps) {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <a className="brand" href="#/" aria-label="Spotify Toolbox home">
+        <a className="brand" href="#/" aria-label="Playlist Toolbox home">
           <span className="brand-mark">
             <span />
           </span>
           <span>
-            SPOTIFY
+            PLAYLIST
             <br />
             <strong>TOOLBOX</strong>
           </span>

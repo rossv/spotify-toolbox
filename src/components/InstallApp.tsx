@@ -43,11 +43,11 @@ export function InstallApp() {
     <section className="panel settings-section">
       <h2>Install app</h2>
       {installed ? (
-        <p>Spotify Toolbox is installed on this device.</p>
+        <p>Playlist Toolbox is installed on this device.</p>
       ) : (
         <>
           <p>
-            Add Spotify Toolbox to your home screen for quicker access. Spotify
+            Add Playlist Toolbox to your home screen for quicker access. Spotify
             features still need an internet connection.
           </p>
           {prompt && (
@@ -55,7 +55,7 @@ export function InstallApp() {
               className="button button--secondary"
               onClick={() => void install()}
             >
-              Install Spotify Toolbox
+              Install Playlist Toolbox
             </button>
           )}
           {message && <p role="status">{message}</p>}

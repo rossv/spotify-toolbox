@@ -1,6 +1,6 @@
 {
   "id": "./",
-  "name": "Spotify Toolbox",
+  "name": "Playlist Toolbox",
   "short_name": "Toolbox",
   "description": "A personal workspace for Spotify playlists.",
   "start_url": "./",
