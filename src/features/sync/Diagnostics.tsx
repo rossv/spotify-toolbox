@@ -76,7 +76,7 @@ export function formatRunSummary(
     ? `${report.destination.count} (${report.destination.freshness}, ${report.destination.verified ? 'verified' : 'not verified'}${report.destination.mayBeStale ? ', may be stale' : ''})`
     : 'unknown'
   const lines = [
-    `Spotify Toolbox build: ${BUILD_ID}`,
+    `Playlist Toolbox build: ${BUILD_ID}`,
     `Status: ${status}`,
     `Stage: ${syncStageLabels[report.stage]}`,
     `Source items: ${report.sourceTotal ?? 'unknown'}`,
